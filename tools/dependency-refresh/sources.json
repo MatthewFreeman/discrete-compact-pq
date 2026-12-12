@@ -1,0 +1,46 @@
+{
+  "archives": [
+    {
+      "name": "openssl-4.1.1.tar.gz",
+      "url": "https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz",
+      "sha256": "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62",
+      "directory": "openssl"
+    },
+    {
+      "name": "boost-1.93.0-b2-nodocs.tar.xz",
+      "url": "https://github.com/boostorg/boost/releases/download/boost-1.93.0/boost-1.93.0-b2-nodocs.tar.xz",
+      "sha256": "1baff5ff15cf3a36b09711761b2487bab4ad8a32b752419e60ea0c99ee04320f",
+      "directory": "boost"
+    },
+    {
+      "name": "liboqs-0.17.0.tar.gz",
+      "url": "https://api.github.com/repos/open-quantum-safe/liboqs/tarball/0.17.0",
+      "sha256": "0bc2cedeb23971e9fb2ddd84659021c6050fdeedf7e5aa742b7f51d69d85241d",
+      "directory": "liboqs"
+    },
+    {
+      "name": "miniupnpc-2.3.5.tar.gz",
+      "url": "https://api.github.com/repos/miniupnp/miniupnp/tarball/miniupnpc_2_3_5",
+      "sha256": "0e6058a784c4c2217ed8e3b871d28fb7f406f686fd554be4b0ecc349e8a3003e",
+      "directory": "miniupnpc"
+    },
+    {
+      "name": "parallel-hashmap-2.1.0.tar.gz",
+      "url": "https://api.github.com/repos/greg7mdp/parallel-hashmap/tarball/v2.1.0",
+      "sha256": "d3a17678384e3b3f780acdf49d44975703f18a5dc6fe4ce4539af7c10b7bfa24",
+      "directory": "parallel-hashmap"
+    },
+    {
+      "name": "googletest-1.18.0.tar.gz",
+      "url": "https://api.github.com/repos/google/googletest/tarball/v1.18.0",
+      "sha256": "05ea6c33b0b9668553224144497e017ea8f3f6d52f4fb5386667aff85a422389",
+      "directory": "googletest"
+    },
+    {
+      "name": "lmdb-1.0.4.tar.gz",
+      "url": "https://gitlab.com/openldap/openldap/-/archive/LMDB_1.0.4/openldap-LMDB_1.0.4.tar.gz",
+      "sha256": "4d90544e2cbd45797fb6386ab9145523c8cf5d756d6902799d748b6189cc3f4c",
+      "directory": "lmdb"
+    }
+  ]
+}

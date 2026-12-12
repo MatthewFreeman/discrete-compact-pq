@@ -1,0 +1,61 @@
+diff --git a/src/CryptoNoteCore/Blockchain.cpp b/src/CryptoNoteCore/Blockchain.cpp
+index 5041b989..797ddc5d 100644
+--- a/src/CryptoNoteCore/Blockchain.cpp
++++ b/src/CryptoNoteCore/Blockchain.cpp
+@@ -243,6 +243,14 @@ bool Blockchain::init(const std::string& config_folder, bool load_existing) {
+       return false;
+     }
+ 
++#if MDB_VERSION_MAJOR >= 1
++    logger(ERROR, BRIGHT_RED)
++        << "LMDB 1.x could not open the blockchain database at " << lmdbPath
++        << ". The database was left in place. Use a new --data-dir to sync from "
++           "scratch, or use the previous binary with this data directory.";
++    return false;
++#endif
++
+     logger(WARNING, BRIGHT_YELLOW)
+         << "Failed to open LMDB database at " << lmdbPath
+         << ", attempting recovery...";
+diff --git a/src/CryptoNoteCore/LMDBBlockchainDB.cpp b/src/CryptoNoteCore/LMDBBlockchainDB.cpp
+index 298b1483..84abd7f6 100644
+--- a/src/CryptoNoteCore/LMDBBlockchainDB.cpp
++++ b/src/CryptoNoteCore/LMDBBlockchainDB.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <cassert>
+ #include <cstring>
++#include <filesystem>
+ #include <stdexcept>
+ 
+ namespace CryptoNote {
+@@ -117,6 +118,29 @@ bool LMDBBlockchainDB::open(const std::string& path) {
+   }
+ #endif
+ 
++#if MDB_VERSION_MAJOR >= 1
++  // Probe under the application lock, without opening or changing the LMDB
++  // lock file. Older LMDB formats must never reach the writable open.
++  std::error_code dataError;
++  const bool hasData = std::filesystem::exists(std::filesystem::path(path) / "data.mdb", dataError);
++  if (dataError) {
++    close();
++    return false;
++  }
++  if (hasData) {
++    MDB_env* probe = nullptr;
++    int rc = mdb_env_create(&probe);
++    if (rc == MDB_SUCCESS) {
++      rc = mdb_env_open(probe, path.c_str(), MDB_RDONLY | MDB_NOLOCK, 0);
++      mdb_env_close(probe);
++    }
++    if (rc != MDB_SUCCESS) {
++      close();
++      return false;
++    }
++  }
++#endif
++
+   int rc = mdb_env_create(&m_env);
+   if (rc) { close(); return false; }
+ 

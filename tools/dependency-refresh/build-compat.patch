@@ -1,0 +1,184 @@
+diff --git a/external/CMakeLists.txt b/external/CMakeLists.txt
+index 135348dd..11c34065 100755
+--- a/external/CMakeLists.txt
++++ b/external/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ set(UPNPC_BUILD_STATIC ON CACHE BOOL "Build static library")
+ set(UPNPC_BUILD_SHARED OFF CACHE BOOL "Build shared library")
+ set(UPNPC_BUILD_TESTS OFF CACHE BOOL "Build test executables")
++set(UPNPC_BUILD_SAMPLE OFF CACHE BOOL "Build sample executables")
+ 
+ if (STATIC AND MSVC)
+   foreach(VAR CMAKE_C_FLAGS_RELEASE)
+@@ -18,7 +19,7 @@ set(LMDB_LIBRARY "lmdb" CACHE STRING "LMDB Library name")
+ 
+ include_directories(${LMDB_INCLUDE})
+ 
+-# liboqs (Open Quantum Safe) — vendored snapshot of upstream 0.13.0,
++# liboqs (Open Quantum Safe) — vendored snapshot of upstream 0.17.0,
+ # pruned to only ML-KEM-768 and ML-DSA-65. See external/liboqs/UPSTREAM.md.
+ # We disable every algorithm family except ML-KEM and ML-DSA, build static only,
+ # and skip OpenSSL while retaining liboqs's runtime CPU dispatch. With a
+@@ -59,21 +60,22 @@ set(OQS_ENABLE_SIG_ml_dsa_87        OFF CACHE BOOL "" FORCE)
+ # Stateful signatures — both off (we keep sig_stfl/sig_stfl.c as a no-op shim)
+ set(OQS_ENABLE_SIG_STFL_XMSS        OFF CACHE BOOL "" FORCE)
+ set(OQS_ENABLE_SIG_STFL_LMS         OFF CACHE BOOL "" FORCE)
++set(OQS_MINIMAL_BUILD "KEM_ml_kem_768;SIG_ml_dsa_65" CACHE STRING "" FORCE)
+ add_subdirectory(liboqs)
+ 
+ # ChaCha20-Poly1305 IETF (RFC 8439) — vendored single-file implementation,
+ # public domain. See external/chacha20poly1305/UPSTREAM.md.
+ add_subdirectory(chacha20poly1305)
+ 
+-set_property(TARGET lmdb upnpc-static gtest gtest_main oqs chacha20poly1305 PROPERTY FOLDER "external")
++set_property(TARGET lmdb libminiupnpc-static gtest gtest_main oqs chacha20poly1305 PROPERTY FOLDER "external")
+ 
+ if(MSVC)
+   if (STATIC)
+     set (UPNPC_FLAGS "/MT")
+   endif()
+-  set_property(TARGET upnpc-static APPEND_STRING PROPERTY COMPILE_FLAGS " -wd4244 -wd4267 -wd4996 ${UPNPC_FLAGS}")
++  set_property(TARGET libminiupnpc-static APPEND_STRING PROPERTY COMPILE_FLAGS " -wd4244 -wd4267 -wd4996 ${UPNPC_FLAGS}")
+ elseif(FREEBSD)
+-  set_property(TARGET upnpc-static APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-undef -Wno-unused-result -Wno-unused-value")
++  set_property(TARGET libminiupnpc-static APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-undef -Wno-unused-result -Wno-unused-value")
+ else()
+-  set_property(TARGET upnpc-static APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-undef -Wno-unused-result -Wno-unused-value")
++  set_property(TARGET libminiupnpc-static APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-undef -Wno-unused-result -Wno-unused-value")
+ endif()
+diff --git a/external/compact-pq/CMakeLists.txt b/external/compact-pq/CMakeLists.txt
+index a949d4a6..7f55d759 100644
+--- a/external/compact-pq/CMakeLists.txt
++++ b/external/compact-pq/CMakeLists.txt
+@@ -58,7 +58,7 @@ else()
+     target_link_libraries(CompactPQLazer PUBLIC ${CORE_LIBRARY_DIR}/../external/liboqs/lib/liboqs.a dl)
+   endif()
+ endif()
+-target_link_libraries(CompactPQLazer PUBLIC ${COMPACT_PQ_GMP_LIBRARY} ${COMPACT_PQ_MPFR_LIBRARY} Threads::Threads)
++target_link_libraries(CompactPQLazer PUBLIC ${COMPACT_PQ_MPFR_LIBRARY} ${COMPACT_PQ_GMP_LIBRARY} Threads::Threads)
+ if(WIN32)
+   # Compile the three upstream compiler-rt routines for this exact MSVC ABI.
+   # A MinGW compiler-rt archive can carry an incompatible CRT/stack runtime.
+@@ -109,7 +109,7 @@ if(TARGET CryptoNoteCore)
+   target_link_libraries(CompactPqCoreTests PRIVATE CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
+   add_test(NAME compact-pq-core COMMAND CompactPqCoreTests)
+   add_executable(CompactPqChainTests ${CORE_ROOT}/tests/CompactPQ/chain_test.cpp ${CORE_ROOT}/tests/UnitTests/ICryptoNoteProtocolQueryStub.cpp)
+-  target_link_libraries(CompactPqChainTests PRIVATE TestGenerator Wallet Transfers NodeRpcProxy Mnemonics Rpc Http P2P CryptoNoteCore CryptoNoteProtocol BlockchainExplorer Checkpoints CheckpointsDns Serialization Crypto CryptoPq System Logging Common upnpc-static gtest ${Boost_LIBRARIES} ${OPENSSL_LIBRARIES})
++  target_link_libraries(CompactPqChainTests PRIVATE TestGenerator Wallet Transfers NodeRpcProxy Mnemonics Rpc Http P2P CryptoNoteCore CryptoNoteProtocol BlockchainExplorer Checkpoints CheckpointsDns Serialization Crypto CryptoPq System Logging Common libminiupnpc-static gtest ${Boost_LIBRARIES} ${OPENSSL_LIBRARIES})
+   add_test(NAME compact-pq-chain COMMAND CompactPqChainTests)
+   if(MSVC)
+     foreach(test_target CompactPqPaymentProofTests CompactPqCoreTests CompactPqChainTests)
+diff --git a/external/liblmdb/CMakeLists.txt b/external/liblmdb/CMakeLists.txt
+index 8040da93..23de211d 100644
+--- a/external/liblmdb/CMakeLists.txt
++++ b/external/liblmdb/CMakeLists.txt
+@@ -6,13 +6,14 @@ project(lmdb LANGUAGES C CXX)
+ 
+ set (lmdb_sources
+ mdb.c
+-midl.c)
++midl.c
++module.c)
+ 
+ include_directories("${CMAKE_CURRENT_SOURCE_DIR}")
+ 
+ add_library(lmdb
+   ${lmdb_sources})
+-target_link_libraries(lmdb)
++target_link_libraries(lmdb ${CMAKE_DL_LIBS})
+ 
+ set_property(TARGET lmdb APPEND PROPERTY COMPILE_FLAGS "-fPIC")
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index c58b1668..ad90c390 100755
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -165,11 +165,11 @@ endif()
+ # CheckpointsDns is the DNS-checkpoint HTTPS fetch (discreted calls fetchDnsCheckpoints
+ # at startup) — see src/CheckpointsDns/CheckpointsDnsFetch.h for why it is a
+ # separate library from Checkpoints.
+-target_link_libraries(Daemon Wallet Transfers NodeRpcProxy Mnemonics Rpc Http P2P CryptoNoteCore Logging Serialization Crypto System Checkpoints CheckpointsDns CryptoNoteProtocol BlockchainExplorer Common upnpc-static ${Boost_LIBRARIES} ${LMDB_LIBRARY})
++target_link_libraries(Daemon Wallet Transfers NodeRpcProxy Mnemonics Rpc Http P2P CryptoNoteCore Logging Serialization Crypto System Checkpoints CheckpointsDns CryptoNoteProtocol BlockchainExplorer Common libminiupnpc-static ${Boost_LIBRARIES} ${LMDB_LIBRARY})
+ target_link_libraries(SimpleWallet Wallet Transfers NodeRpcProxy Rpc Http CryptoNoteCore Logging Serialization Crypto System Checkpoints Mnemonics Common ${Boost_LIBRARIES})
+ target_link_libraries(GreenWallet Wallet Transfers NodeRpcProxy Rpc Http CryptoNoteCore Logging Serialization Crypto System Checkpoints Mnemonics Common ${Boost_LIBRARIES})
+ target_link_libraries(PaymentGateService PaymentGate JsonRpcServer InProcessNode Wallet Transfers NodeRpcProxy Rpc Http P2P CryptoNoteCore Logging Serialization Crypto System Checkpoints CheckpointsDns
+-                      CryptoNoteProtocol BlockchainExplorer Common upnpc-static ${Boost_LIBRARIES} ${LMDB_LIBRARY})
++                      CryptoNoteProtocol BlockchainExplorer Common libminiupnpc-static ${Boost_LIBRARIES} ${LMDB_LIBRARY})
+ # Wallet/Transfers/NodeRpcProxy/Rpc/Http are linked for the DNS checkpoint signer:
+ # the read-only wallet seed loader (MiningKeyLoader) and the HTTPS checkpoint
+ # downloader used by --verify-checkpoint (CheckpointsDns).
+@@ -242,3 +242,5 @@ set_property(TARGET GreenWallet PROPERTY OUTPUT_NAME "greenwallet")
+ set_property(TARGET PaymentGateService PROPERTY OUTPUT_NAME "walletd")
+ set_property(TARGET AdminTools PROPERTY OUTPUT_NAME "admin-tools")
+ 
++
++target_link_libraries(P2P PRIVATE libminiupnpc-static)
+diff --git a/src/P2p/NetNode.cpp b/src/P2p/NetNode.cpp
+index 63b03656..f54ee71f 100755
+--- a/src/P2p/NetNode.cpp
++++ b/src/P2p/NetNode.cpp
+@@ -36,9 +36,9 @@
+ #include <boost/uuid/uuid_io.hpp>
+ #include <boost/utility/value_init.hpp>
+ 
+-#include <miniupnpc/miniupnpc.h>
+-#include <miniupnpc/upnpcommands.h>
+-#include <miniupnpc/upnpdev.h>
++#include <miniupnpc.h>
++#include <upnpcommands.h>
++#include <upnpdev.h>
+ 
+ #include "version.h"
+ #include "Common/StdInputStream.h"
+@@ -82,7 +82,8 @@ void addPortMapping(const Logging::LoggerRef& logger, uint32_t port, uint32_t ex
+   UPNPUrls urls;
+   IGDdatas igdData;
+   char lanAddress[64];
+-  result = UPNP_GetValidIGD(deviceList, &urls, &igdData, lanAddress, sizeof lanAddress);
++  char wanAddress[64];
++  result = UPNP_GetValidIGD(deviceList, &urls, &igdData, lanAddress, sizeof lanAddress, wanAddress, sizeof wanAddress);
+   freeUPNPDevlist(deviceList);
+   if (result != 0) {
+     if (result == 1) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1f7a79bf..d8456950 100755
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -8,7 +8,7 @@ add_test(NAME P2pTransportTests COMMAND P2pTransportTests)
+ set_tests_properties(P2pTransportTests PROPERTIES TIMEOUT 90)
+ 
+ add_executable(P2pTransportNodeTests test_p2p_transport_nodes.cpp)
+-target_link_libraries(P2pTransportNodeTests TestGenerator P2P CryptoNoteProtocol Wallet CryptoNoteCore BlockchainExplorer System Logging Serialization Common Crypto upnpc-static ${Boost_LIBRARIES})
++target_link_libraries(P2pTransportNodeTests TestGenerator P2P CryptoNoteProtocol Wallet CryptoNoteCore BlockchainExplorer System Logging Serialization Common Crypto libminiupnpc-static ${Boost_LIBRARIES})
+ 
+ add_executable(P2pTransportBench benchmark_p2p_transport.cpp)
+ target_link_libraries(P2pTransportBench P2P System ${Boost_LIBRARIES})
+@@ -78,7 +78,7 @@ add_executable(PqMinerKeyTests test_miner_keys.cpp)
+ add_executable(PqWalletLegacyEnvelopeTests test_wallet_legacy_envelope.cpp)
+ add_executable(SentPaymentsStoreTests test_sent_payments_store.cpp)
+ 
+-target_link_libraries(IntegrationTests IntegrationTestLibrary Wallet NodeRpcProxy InProcessNode P2P Rpc Http CryptoNoteProtocol Transfers Serialization System CryptoNoteCore Logging Common Crypto BlockchainExplorer Checkpoints gtest Mnemonics upnpc-static ${Boost_LIBRARIES})
++target_link_libraries(IntegrationTests IntegrationTestLibrary Wallet NodeRpcProxy InProcessNode P2P Rpc Http CryptoNoteProtocol Transfers Serialization System CryptoNoteCore Logging Common Crypto BlockchainExplorer Checkpoints gtest Mnemonics libminiupnpc-static ${Boost_LIBRARIES})
+ target_link_libraries(NodeRpcProxyTests NodeRpcProxy CryptoNoteCore Rpc Http Serialization System Logging Common Crypto ${Boost_LIBRARIES})
+ target_link_libraries(SystemTests System gtest_main ${Boost_LIBRARIES})
+ target_link_libraries(UnitTests gtest_main PaymentGate JsonRpcServer Wallet TestGenerator InProcessNode NodeRpcProxy Rpc Http Transfers Serialization System Logging BlockchainExplorer CryptoNoteCore Checkpoints Common Crypto Mnemonics ${Boost_LIBRARIES})
+diff --git a/tests/CompactPQ/reserve_process_test.h b/tests/CompactPQ/reserve_process_test.h
+index 6cd9d825..98568fe0 100644
+--- a/tests/CompactPQ/reserve_process_test.h
++++ b/tests/CompactPQ/reserve_process_test.h
+@@ -1,5 +1,5 @@
+ #pragma once
+-#include <boost/process.hpp>
++#include <boost/process/v1.hpp>
+ #include <cstdlib>
+ #include <string>
+ 
+@@ -37,7 +37,7 @@ static int reserveProcessChild(const std::string& mode,const std::string& direct
+ }
+ 
+ TEST(CompactCore,ProcessExitKeepsReserveUndoAndSpentKeysAtomic) {
+-  namespace bp=boost::process;
++  namespace bp=boost::process::v1;
+   const auto path=std::filesystem::temp_directory_path()/
+     ("compact-process-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+   ASSERT_TRUE(std::filesystem::create_directory(path));
