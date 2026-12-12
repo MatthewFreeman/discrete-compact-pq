@@ -90,6 +90,9 @@ def main():
         with started(args.previous_daemon, old) as baseline:
             pass
         protected = {name: digest(old_db / name) for name in ("data.mdb", "lock.mdb")}
+        with started(args.upgraded_daemon, root / "fresh") as fresh:
+            if fresh != baseline:
+                raise RuntimeError("Fresh directory did not start at the expected genesis")
         failed = subprocess.run(command(args.upgraded_daemon, old, port()), stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=25)
         if failed.returncode == 0 or b"LMDB 1.x could not open" not in failed.stdout:
@@ -112,7 +115,7 @@ def main():
             if rolled_back != baseline:
                 raise RuntimeError("Rollback tip differs")
         print(json.dumps({"legacy_refused_without_changes": True,
-                          "converted_tables": before.count(b"database="),
+                          "fresh_directory_boot": True, "converted_tables": before.count(b"database="),
                           "isolated_tip_height": baseline[0] - 1, "reopen_and_rollback": True}))
 
 

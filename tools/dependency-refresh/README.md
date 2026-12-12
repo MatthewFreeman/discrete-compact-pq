@@ -26,16 +26,24 @@ JOBS=8 bash "$recipe/build.sh" "$work"
 ctest --test-dir "$work/build" --output-on-failure
 ```
 
-## Moving from the in-tree LMDB
+## Upgrade by syncing from scratch
 
-The in-tree LMDB and LMDB 1.0.4 use different data formats. A staged binary probes the data under the application lock before the writable open. If the open fails, the staged binary stops before automatic salvage, database rotation or rebuild.
+Stop the previous daemon. Create an empty data directory and start the new daemon there. This is the standard upgrade path for this build and requires no database conversion.
 
-1. Stop the previous daemon. Preserve a closed backup and keep the previous executable and data directory available for rollback.
-2. Use the previous checkout's `mdb_dump -a` to export the closed environment. Load that dump with the staged LMDB 1.0.4 `mdb_load` into an empty `blockchain.lmdb` directory under a separate data directory. LMDB lock files are created by the respective engines. The newer loader can warn about the legacy `duplicates` keyword. Verify the actual `dupsort` and `dupfixed` flags in the resulting dump.
-3. Before using the new directory, compare all named-table records and table flags by dumping it again with LMDB 1.0.4. Start the staged daemon against the new directory in isolation. Verify the expected chain tip and reopen it before switching over.
-4. To roll back, stop the staged daemon and point the previous executable at the preserved previous-format directory. If the staged daemon advanced the chain, let the previous daemon replay or synchronize the intervening blocks and verify the tip and finality before serving clients.
+```sh
+data_dir="$HOME/.Discrete-lmdb1"
+mkdir -- "$data_dir" && "$work/build/src/discreted" --data-dir "$data_dir"
+```
 
-The [storage check](check-storage.py) exercises the wrong-format refusal, checks both old LMDB files by SHA-256, compares the converted records and table flags, and verifies reopen and rollback. Use an isolated network namespace with loopback enabled. Arguments are the old and new `discreted` binaries, the old and new `mdb_dump` binaries, and the new `mdb_load` binary.
+Give the node time to reach the expected tip before pointing wallet clients at it. Use the same network as before. Carry over any required network and RPC settings explicitly. Keep existing wallet files and the old data directory. To roll back, stop the new daemon and start the previous binary with its previous data directory. It can catch up from the tip stored there.
+
+The in-tree LMDB and LMDB 1.0.4 use different data formats. If the new daemon is pointed at an incompatible database, it stops before salvage, rotation or rebuild and reports how to select a fresh directory.
+
+### Optional offline conversion
+
+A closed export can save the time and bandwidth of a full sync for operators with a large local history. Use the previous checkout's `mdb_dump -a` to export the closed environment. Use the staged 1.0.4 `mdb_load` to load the dump into an empty `blockchain.lmdb` directory under a separate data directory. Compare the named-table records and flags with a new dump before switching over. The newer loader can warn about the legacy `duplicates` keyword. Verify `dupsort` and `dupfixed` in the resulting dump. Keep the original directory for rollback.
+
+The [storage check](check-storage.py) verifies startup in a fresh directory, refusal of an incompatible database without modifying it, and reopening a converted copy. It also reopens the preserved database using the previous binary. Run it in an isolated network namespace with loopback enabled. Its arguments are the old and new `discreted` binaries, the old and new `mdb_dump` binaries, and the new `mdb_load` binary.
 
 ## Wallet seed compatibility probe
 

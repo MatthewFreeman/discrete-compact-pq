@@ -9,8 +9,8 @@ index 5041b989..797ddc5d 100644
 +#if MDB_VERSION_MAJOR >= 1
 +    logger(ERROR, BRIGHT_RED)
 +        << "LMDB 1.x could not open the blockchain database at " << lmdbPath
-+        << ". The database was left in place. Use the compatible previous binary, "
-+           "or validate an offline conversion in a separate data directory.";
++        << ". The database was left in place. Use a new --data-dir to sync from "
++           "scratch, or use the previous binary with this data directory.";
 +    return false;
 +#endif
 +
