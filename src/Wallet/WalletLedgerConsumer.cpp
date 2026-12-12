@@ -213,7 +213,12 @@ bool WalletLedgerConsumer::scanReader(const ITransactionReader& reader, uint32_t
   }
   Crypto::Hash txid = reader.getTransactionHash();
   bool affected = m_state.processTransaction(prefix, txid, height, timestamp);
-  if (affected && height != WalletLedger::UNCONFIRMED_HEIGHT && prefix.txType == TX_COMPACT_PQ) {
+  // A confirmed transaction leaves the known-pool set. Otherwise a reorg that
+  // returns it to the daemon's pool before any pool-deletion notice would show
+  // neither an addition nor a deletion, and the receipt would vanish instead of
+  // returning as pending. A later pool sighting of a confirmed transaction is a
+  // no-op in the ledger, so clearing it is safe for every transaction type.
+  if (affected && height != WalletLedger::UNCONFIRMED_HEIGHT) {
     m_poolTxs.erase(txid);
 #ifdef DISCRETE_COMPACT_PQ
     m_compactReservations.erase(txid);

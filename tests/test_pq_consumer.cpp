@@ -299,6 +299,55 @@ TEST(WalletLedgerConsumer, ReorgReturnsReceiveToPoolAsPendingNotSpendable) {
     EXPECT_EQ(consumer.lockLedger()->historyByTxid(txid), nullptr);
 }
 
+// A receipt seen in the pool, then confirmed, then detached before any pool
+// deletion notice must come back as pending when the daemon re-pools it. That
+// needs the confirmation to clear the known-pool entry; otherwise the
+// synchronizer's pool difference reports neither an addition nor a deletion.
+TEST(WalletLedgerConsumer, ConfirmedPoolReceiptReturnsAsPendingAfterDetach) {
+    Logging::ConsoleLogger logger(Logging::ERROR);
+    PqWalletKeys me   = derivePqWalletKeys(spendSecret(9, 1));
+    PqWalletKeys them = derivePqWalletKeys(spendSecret(7, 3));
+    WalletLedgerConsumer consumer(me, SynchronizationStart{0, 0}, logger);
+
+    Transaction tx = payTo(them, me, 1000000, 700, 0x57);
+    Crypto::Hash txid = getObjectHash(tx);
+    std::vector<Crypto::Hash> noDeletes;
+    auto poolAdd = [&] {
+        std::vector<std::unique_ptr<ITransactionReader>> added;
+        added.push_back(createTransactionPrefix(tx));
+        return consumer.onPoolUpdated(added, noDeletes);
+    };
+
+    ASSERT_FALSE(poolAdd());
+    EXPECT_EQ(consumer.lockLedger()->pendingBalance(), 700u);
+    EXPECT_EQ(consumer.getKnownPoolTxIds().count(txid), 1u);
+
+    CompleteBlock cb = makeBlock(tx);
+    ASSERT_EQ(consumer.onNewBlocks(&cb, 14, 1), 1u);
+    EXPECT_EQ(consumer.lockLedger()->spendableBalance(), 700u);
+    EXPECT_EQ(consumer.getKnownPoolTxIds().count(txid), 0u);
+
+    // A late pool sighting of the confirmed tx changes nothing.
+    ASSERT_FALSE(poolAdd());
+    EXPECT_EQ(consumer.lockLedger()->spendableBalance(), 700u);
+    EXPECT_EQ(consumer.lockLedger()->pendingBalance(), 0u);
+    EXPECT_EQ(consumer.getKnownPoolTxIds().count(txid), 0u);
+
+    // Detach with no pool deletion, then the daemon re-pools the tx.
+    consumer.onBlockchainDetach(14);
+    EXPECT_EQ(consumer.lockLedger()->balance(), 0u);
+    ASSERT_FALSE(poolAdd());
+    EXPECT_EQ(consumer.lockLedger()->pendingBalance(), 700u);
+    EXPECT_EQ(consumer.lockLedger()->spendableBalance(), 0u);
+    ASSERT_NE(consumer.lockLedger()->historyByTxid(txid), nullptr);
+    EXPECT_EQ(consumer.lockLedger()->historyByTxid(txid)->height, WalletLedger::UNCONFIRMED_HEIGHT);
+
+    // Re-mined: available again, once.
+    ASSERT_EQ(consumer.onNewBlocks(&cb, 14, 1), 1u);
+    EXPECT_EQ(consumer.lockLedger()->spendableBalance(), 700u);
+    EXPECT_EQ(consumer.lockLedger()->balance(), 700u);
+}
+
 TEST(WalletLedgerConsumer, ConcurrentLocalAndPoolDeliveryScansOnceAndKeepsOutgoingHistory) {
     Logging::ConsoleLogger logger(Logging::ERROR);
     PqWalletKeys me = derivePqWalletKeys(spendSecret(9, 1));
