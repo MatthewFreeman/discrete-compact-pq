@@ -20,6 +20,7 @@
 #include "Serialization/BlockchainExplorerDataSerialization.h"
 #include "../UnitTests/ICryptoNoteProtocolQueryStub.h"
 #include "Rpc/RpcServer.h"
+#include "Common/StringTools.h"
 #include "Rpc/RpcServerConfig.h"
 #include "P2p/NetNode.h"
 #include "P2p/LevinProtocol.h"
@@ -27,6 +28,7 @@
 #include "PqAddress.h"
 #include "Common/StringTools.h"
 #include <sstream>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -45,6 +47,12 @@ struct CompactPqChainTestAccess {
   }
 };
 struct CompactPqRpcTestAccess {
+  static bool submit(RpcServer& rpc, const Transaction& transaction) {
+    COMMAND_RPC_SEND_RAW_TRANSACTION::request request{};
+    COMMAND_RPC_SEND_RAW_TRANSACTION::response response{};
+    request.tx_as_hex = Common::toHex(toBinaryArray(transaction));
+    return rpc.on_send_raw_transaction(request, response) && response.status == CORE_RPC_STATUS_OK;
+  }
   static bool check(RpcServer& rpc,const COMMAND_RPC_CHECK_TRANSACTION_PROOF::request& request,
       COMMAND_RPC_CHECK_TRANSACTION_PROOF::response& response){return rpc.on_check_transaction_proof(request,response);}
 };
@@ -105,18 +113,31 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   EXPECT_FALSE(admit(*core,deposit));EXPECT_EQ(reserve(*core),0u);
   BlockInfo used,failed;EXPECT_FALSE(core->get_blockchain_storage().checkTransactionInputs(deposit,used,failed));
   ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp));timestamp+=step;
-  ASSERT_EQ(core->getCurrentBlockchainHeight(),15u);ASSERT_TRUE(admit(*core,deposit));EXPECT_EQ(reserve(*core),0u);
+  ASSERT_EQ(core->getCurrentBlockchainHeight(),15u);
+  ICryptoNoteProtocolQueryStub protocol;
+  {
+    CryptoNoteProtocolHandler handler(currency, dispatcher, *core, nullptr, logger, 1, 0);
+    NodeServer p2p(dispatcher, handler, logger);
+    RpcServerConfig rpcConfig;
+    RpcServer rpc(rpcConfig, dispatcher, logger, *core, p2p, protocol);
+    ASSERT_TRUE(CompactPqRpcTestAccess::submit(rpc, deposit));
+  }
+  EXPECT_EQ(reserve(*core),0u);
   EXPECT_FALSE(CompactPqChainTestAccess::at(core->get_blockchain_storage(),deposit,14));
   EXPECT_TRUE(CompactPqChainTestAccess::at(core->get_blockchain_storage(),deposit,15));
   EXPECT_TRUE(core->get_blockchain_storage().checkTransactionInputs(deposit,used,failed));
   WalletLedgerConsumer consumer(pqTrackingKeys(recipient),SynchronizationStart{0,0},logger);
-  consumer.state().setCompactChainId(chain);consumer.state().setDepositConfig(PqDepositScheme::SingleKeyIndex,0);
+  consumer.lockLedger()->setCompactChainId(chain);consumer.lockLedger()->setDepositConfig(PqDepositScheme::SingleKeyIndex,0);
   std::vector<std::unique_ptr<ITransactionReader>> pending;pending.push_back(createTransactionPrefix(deposit));
-  ASSERT_FALSE(consumer.onPoolUpdated(pending,{}));EXPECT_EQ(consumer.state().pendingBalance(),amount-fee);
-  EXPECT_TRUE(consumer.state().compactSpendableInputs().empty());
+  ASSERT_FALSE(consumer.onPoolUpdated(pending,{}));EXPECT_EQ(consumer.lockLedger()->pendingBalance(),amount-fee);
+  const auto pendingBalances = consumer.batchBalanceSnapshot({44});
+  ASSERT_EQ(pendingBalances.balances.size(), 1u);
+  EXPECT_EQ(pendingBalances.aggregate.available, 0u);
+  EXPECT_EQ(pendingBalances.aggregate.locked, amount - fee);
+  EXPECT_EQ(pendingBalances.balances[0].locked, amount / 2);
+  EXPECT_TRUE(consumer.lockLedger()->compactSpendableInputs().empty());
   bool found=false;for(const auto& tx:core->getMemoryPool())if(tx.id==getObjectHash(deposit)){EXPECT_EQ(tx.fee,fee);found=true;}EXPECT_TRUE(found);
   ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp,{deposit}));timestamp+=step;EXPECT_EQ(reserve(*core),amount-fee);
-  ICryptoNoteProtocolQueryStub protocol;
   {
     // Actual RPC handler against the in-process Core/LMDB chain. No P2P/RPC start.
     CryptoNoteProtocolHandler handler(currency,dispatcher,*core,nullptr,logger,1,0);
@@ -147,29 +168,36 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   TransactionDetails detailsRoundTrip;ASSERT_TRUE(fromBinaryArray(detailsRoundTrip,toBinaryArray(depositDetails)));EXPECT_TRUE(detailsRoundTrip.hasHiddenAmounts);
   CompleteBlock confirmed;confirmed.block=Block();confirmed.blockHash=core->getBlockIdByHeight(15);
   confirmed.transactions.push_back(std::shared_ptr<ITransactionReader>(createTransactionPrefix(deposit).release()));
-  ASSERT_EQ(consumer.onNewBlocks(&confirmed,15,1),1u);EXPECT_EQ(consumer.state().pendingBalance(),0u);
+  ASSERT_EQ(consumer.onNewBlocks(&confirmed,15,1),1u);EXPECT_EQ(consumer.lockLedger()->pendingBalance(),0u);
   WalletLedgerConsumer reorgConsumer(pqTrackingKeys(recipient), SynchronizationStart{0,0}, logger);
-  reorgConsumer.state().setCompactChainId(chain);
-  reorgConsumer.state().setDepositConfig(PqDepositScheme::SingleKeyIndex,0);
+  reorgConsumer.lockLedger()->setCompactChainId(chain);
+  reorgConsumer.lockLedger()->setDepositConfig(PqDepositScheme::SingleKeyIndex,0);
   ASSERT_FALSE(reorgConsumer.onPoolUpdated(pending,{}));
-  ASSERT_EQ(reorgConsumer.state().pendingBalance(),amount-fee);
+  ASSERT_EQ(reorgConsumer.lockLedger()->pendingBalance(),amount-fee);
   ASSERT_EQ(reorgConsumer.onNewBlocks(&confirmed,15,1),1u);
   EXPECT_EQ(reorgConsumer.getKnownPoolTxIds().count(getObjectHash(deposit)),0u);
   reorgConsumer.onBlockchainDetach(15);
   ASSERT_FALSE(reorgConsumer.onPoolUpdated(pending,{}));
   ASSERT_FALSE(reorgConsumer.onPoolUpdated(pending,{}));
-  EXPECT_EQ(reorgConsumer.state().pendingBalance(),amount-fee);
-  EXPECT_EQ(reorgConsumer.state().historyCount(),1u);
+  EXPECT_EQ(reorgConsumer.lockLedger()->pendingBalance(),amount-fee);
+  EXPECT_EQ(reorgConsumer.lockLedger()->historyCount(),1u);
   EXPECT_TRUE(reorgConsumer.compactSpendableInputs().empty());
   ASSERT_EQ(reorgConsumer.onNewBlocks(&confirmed,15,1),1u);
-  EXPECT_EQ(reorgConsumer.state().pendingBalance(),0u);
-  EXPECT_EQ(reorgConsumer.state().balance(),amount-fee);
+  EXPECT_EQ(reorgConsumer.lockLedger()->pendingBalance(),0u);
+  EXPECT_EQ(reorgConsumer.lockLedger()->balance(),amount-fee);
   // A mined tx leaves the pool, and the synchronizer reports it as deleted;
   // the ledger keeps its confirmed effects and stops tracking it as pooled.
-  ASSERT_FALSE(consumer.onPoolUpdated({}, {getObjectHash(deposit)}));EXPECT_EQ(consumer.state().pendingBalance(),0u);
-  EXPECT_EQ(consumer.state().depositBalance(44),amount/2);EXPECT_EQ(consumer.state().unattributedBalance(),amount-amount/2-fee);
-  EXPECT_TRUE(consumer.state().spendableInputs().empty());ASSERT_EQ(consumer.state().compactSpendableInputs().size(),2u);
-  std::stringstream state;consumer.state().save(state);const auto cache=state.str();ASSERT_EQ(static_cast<uint8_t>(cache[0]),9u);
+  ASSERT_FALSE(consumer.onPoolUpdated({}, {getObjectHash(deposit)}));EXPECT_EQ(consumer.lockLedger()->pendingBalance(),0u);
+  EXPECT_EQ(consumer.lockLedger()->depositBalance(44),amount/2);EXPECT_EQ(consumer.lockLedger()->unattributedBalance(),amount-amount/2-fee);
+  const auto confirmedBalances = consumer.batchBalanceSnapshot({44});
+  ASSERT_EQ(confirmedBalances.balances.size(), 1u);
+  EXPECT_EQ(confirmedBalances.scannedHeight, 15u);
+  EXPECT_EQ(confirmedBalances.aggregate.available, amount - fee);
+  EXPECT_EQ(confirmedBalances.aggregate.locked, 0u);
+  EXPECT_EQ(confirmedBalances.balances[0].available, amount / 2);
+  EXPECT_NE(pendingBalances.outputsDigest, confirmedBalances.outputsDigest);
+  EXPECT_TRUE(consumer.lockLedger()->spendableInputs().empty());ASSERT_EQ(consumer.lockLedger()->compactSpendableInputs().size(),2u);
+  std::stringstream state;consumer.lockLedger()->save(state);const auto cache=state.str();ASSERT_EQ(static_cast<uint8_t>(cache[0]),9u);
   WalletLedger restored(pqTrackingKeys(recipient));restored.setCompactChainId(chain);restored.load(state);restored.setDepositConfig(PqDepositScheme::SingleKeyIndex,0);
   EXPECT_EQ(restored.balance(),amount-fee);EXPECT_EQ(restored.compactSpendableInputs().size(),2u);
   for(size_t n=1;n<cache.size();n++){
@@ -228,31 +256,31 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   const auto releaseSend=[&]{consumer.finishCompactPqReservation(transferId,reservation,false);};
   unsigned relayCalls=0;
   EXPECT_THROW(relayCompactPqTransaction(transfer,reserveSend,releaseSend,[&](const Transaction&,const CompactPqRelayCallback& callback){
-    ++relayCalls;EXPECT_TRUE(consumer.state().compactSpendableInputs().empty());
+    ++relayCalls;EXPECT_TRUE(consumer.lockLedger()->compactSpendableInputs().empty());
     callback(std::make_error_code(std::errc::connection_refused));
   }),std::system_error);
-  EXPECT_EQ(consumer.state().compactSpendableInputs().size(),2u);EXPECT_EQ(consumer.state().balance(),amount-fee);
+  EXPECT_EQ(consumer.lockLedger()->compactSpendableInputs().size(),2u);EXPECT_EQ(consumer.lockLedger()->balance(),amount-fee);
   EXPECT_THROW(relayCompactPqTransaction(transfer,reserveSend,releaseSend,[&](const Transaction&,const CompactPqRelayCallback&){
     ++relayCalls;throw std::runtime_error("local relay dispatch failure");
   }),std::runtime_error);
-  EXPECT_EQ(consumer.state().compactSpendableInputs().size(),2u);
+  EXPECT_EQ(consumer.lockLedger()->compactSpendableInputs().size(),2u);
   relayCompactPqTransaction(transfer,reserveSend,releaseSend,[&](const Transaction& tx,const CompactPqRelayCallback& callback){
     ++relayCalls;
     // A second sender cannot reserve the same inputs while the first relay is
     // in flight, and must not release the first transaction's reservation.
     EXPECT_THROW(consumer.reserveCompactPqTransaction(tx),std::runtime_error);
-    EXPECT_TRUE(consumer.state().compactSpendableInputs().empty());
+    EXPECT_TRUE(consumer.lockLedger()->compactSpendableInputs().empty());
     callback(admit(*core,tx)?std::error_code{}:std::make_error_code(std::errc::invalid_argument));
   });
-  EXPECT_EQ(relayCalls,3u);EXPECT_TRUE(consumer.state().compactSpendableInputs().empty());
+  EXPECT_EQ(relayCalls,3u);EXPECT_TRUE(consumer.lockLedger()->compactSpendableInputs().empty());
   ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp,{transfer}));timestamp+=step;
   EXPECT_EQ(reserve(*core),amount-2*fee);const auto transferHeight=core->getCurrentBlockchainHeight()-1;
   CompleteBlock confirmedTransfer;confirmedTransfer.block=Block();confirmedTransfer.blockHash=core->getBlockIdByHeight(transferHeight);
   confirmedTransfer.transactions.push_back(std::shared_ptr<ITransactionReader>(createTransactionPrefix(transfer).release()));
   ASSERT_EQ(consumer.onNewBlocks(&confirmedTransfer,transferHeight,1),1u);
-  EXPECT_EQ(consumer.state().pendingBalance(),0u);EXPECT_EQ(consumer.state().balance(),amount-2*fee);
+  EXPECT_EQ(consumer.lockLedger()->pendingBalance(),0u);EXPECT_EQ(consumer.lockLedger()->balance(),amount-2*fee);
   releaseSend(); // A late relay failure/pool deletion cannot undo mined effects.
-  EXPECT_EQ(consumer.state().balance(),amount-2*fee);
+  EXPECT_EQ(consumer.lockLedger()->balance(),amount-2*fee);
   consumer.onBlockchainDetach(transferHeight);
   std::vector<std::unique_ptr<ITransactionReader>> returnedTransfer;
   returnedTransfer.push_back(createTransactionPrefix(transfer));
@@ -268,9 +296,13 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   ASSERT_NE(restored.historyByTxid(getObjectHash(transfer)),nullptr);EXPECT_EQ(restored.historyByTxid(getObjectHash(transfer))->fee,fee);
   restored.rollbackToHeight(transferHeight);EXPECT_EQ(restored.balance(),amount-fee);EXPECT_EQ(restored.compactSpendableInputs().size(),2u);
   ASSERT_TRUE(restored.processTransaction(transfer,getObjectHash(transfer),transferHeight));
-  consumer.onBlockchainDetach(15);EXPECT_EQ(consumer.state().balance(),0u);
-  ASSERT_FALSE(consumer.onPoolUpdated(pending,{}));EXPECT_EQ(consumer.state().pendingBalance(),amount-fee);
-  ASSERT_FALSE(consumer.onPoolUpdated({}, {getObjectHash(deposit)}));EXPECT_EQ(consumer.state().balance(),0u);
+  consumer.onBlockchainDetach(15);EXPECT_EQ(consumer.lockLedger()->balance(),0u);
+  const auto detachedBalances = consumer.batchBalanceSnapshot({44});
+  EXPECT_LT(detachedBalances.scannedHeight, confirmedBalances.scannedHeight);
+  EXPECT_EQ(detachedBalances.aggregate.available, 0u);
+  EXPECT_EQ(detachedBalances.aggregate.locked, 0u);
+  ASSERT_FALSE(consumer.onPoolUpdated(pending,{}));EXPECT_EQ(consumer.lockLedger()->pendingBalance(),amount-fee);
+  ASSERT_FALSE(consumer.onPoolUpdated({}, {getObjectHash(deposit)}));EXPECT_EQ(consumer.lockLedger()->balance(),0u);
   // Reopen the real database before spending its hidden output.
   ASSERT_TRUE(core->deinit());core.reset();core=std::make_unique<Core>(currency,nullptr,logger,dispatcher);ASSERT_TRUE(core->init(config,minerConfig,false));gen.setBlockchain(&core->get_blockchain_storage());
   EXPECT_EQ(reserve(*core),amount-2*fee);EXPECT_EQ(core->getCurrentBlockchainHeight(),transferHeight+1);
@@ -289,6 +321,137 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   std::cout<<"Core bytes deposit="<<toBinaryArray(deposit).size()<<" transfer="<<toBinaryArray(transfer).size()<<" withdrawal="<<toBinaryArray(withdrawal).size()<<"\n";
   ASSERT_TRUE(core->deinit());
 }
+TEST(CompactChain,ReadinessTracksCanonicalTipAndCheckpoint) {
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  auto currency = CurrencyBuilder(logger).testnet(true).currency();
+  auto root = std::filesystem::temp_directory_path() /
+      ("tip-checkpoint-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directories(root));
+  CoreConfig config;
+  config.configFolder = root.string();
+  MinerConfig minerConfig;
+  System::Dispatcher dispatcher;
+  Core core(currency, nullptr, logger, dispatcher);
+  ASSERT_TRUE(core.init(config, minerConfig, false));
+  struct Peers : p2p_endpoint_stub {
+    CryptoNoteConnectionContext peer{};
+    CryptoNoteConnectionContext ahead{};
+    void for_each_connection(const std::function<void(CryptoNoteConnectionContext&, PeerIdType)>& visit) override {
+      visit(peer, 1);
+      visit(ahead, 2);
+    }
+  } peers;
+  peers.ahead.m_connection_id.data[0] = 1;
+  CryptoNoteProtocolHandler protocol(currency, dispatcher, core, &peers, logger, 1);
+  struct Observer : ICryptoNoteProtocolObserver {
+    unsigned transitions = 0;
+    void blockchainSynchronized(uint32_t) override { ++transitions; }
+  } observer;
+  ASSERT_TRUE(protocol.addObserver(&observer));
+  CORE_SYNC_DATA genesis{};
+  ASSERT_TRUE(protocol.get_payload_sync_data(genesis));
+  EXPECT_FALSE(protocol.isSynchronized());
+
+  AccountBase miner;
+  miner.generate();
+  test_generator gen(currency);
+  gen.setBlockchain(&core.get_blockchain_storage());
+  Block genesisBlock;
+  ASSERT_TRUE(core.getBlockByHash(genesis.top_id, genesisBlock));
+  std::vector<size_t> priorSizes;
+  gen.addBlock(genesisBlock, 0, 0, priorSizes, 0);
+  Block next;
+  ASSERT_TRUE(prepareBlock(core, currency, gen, miner, std::time(nullptr) - 86400, {}, next));
+  CORE_SYNC_DATA nextTip{};
+  nextTip.current_height = genesis.current_height + 1;
+  nextTip.top_id = get_block_hash(next);
+  ASSERT_TRUE(protocol.process_payload_sync_data(nextTip, peers.ahead, true));
+  EXPECT_FALSE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 0u);
+  ASSERT_TRUE(protocol.process_payload_sync_data(genesis, peers.peer, true));
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 1u);
+  ASSERT_TRUE(protocol.process_payload_sync_data(nextTip, peers.ahead, false));
+  protocol.on_idle();
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 1u);
+  protocol.onConnectionClosed(peers.peer);
+  EXPECT_FALSE(protocol.isSynchronized());
+  peers.peer = CryptoNoteConnectionContext{};
+  ASSERT_TRUE(protocol.process_payload_sync_data(genesis, peers.peer, true));
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 2u);
+
+  // The second node serves the canonical block it advertised, through the
+  // same inventory and object handlers used for normal initial sync.
+  peers.ahead.m_state = CryptoNoteConnectionContext::state_synchronizing;
+  ASSERT_TRUE(protocol.start_sync(peers.ahead));
+  NOTIFY_RESPONSE_CHAIN_ENTRY::request inventory{};
+  inventory.start_height = 0;
+  inventory.total_height = nextTip.current_height;
+  inventory.m_block_ids = {genesis.top_id, nextTip.top_id};
+  BinaryArray reply;
+  bool handled = false;
+  protocol.handleCommand(true, NOTIFY_RESPONSE_CHAIN_ENTRY::ID, LevinProtocol::encode(inventory), reply,
+                         peers.ahead, handled);
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(peers.ahead.m_requested_objects.count(nextTip.top_id), 1u);
+  protocol.on_idle();
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 2u);
+
+  Checkpoints anchors(logger);
+  ASSERT_TRUE(anchors.add_checkpoint(1, Common::podToHex(get_block_hash(next))));
+  core.set_checkpoints(std::move(anchors));
+  protocol.on_idle();
+  EXPECT_FALSE(protocol.isSynchronized());
+  NOTIFY_RESPONSE_GET_OBJECTS::request batch{};
+  batch.current_blockchain_height = nextTip.current_height;
+  batch.blocks.push_back({Common::asString(toBinaryArray(next)), {}});
+  handled = false;
+  protocol.handleCommand(true, NOTIFY_RESPONSE_GET_OBJECTS::ID, LevinProtocol::encode(batch), reply,
+                         peers.ahead, handled);
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(core.get_tail_id(), nextTip.top_id);
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 3u);
+  CORE_SYNC_DATA caughtUp{};
+  ASSERT_TRUE(protocol.get_payload_sync_data(caughtUp));
+  ASSERT_TRUE(protocol.process_payload_sync_data(caughtUp, peers.peer, false));
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 3u);
+  protocol.onConnectionClosed(peers.ahead);
+  EXPECT_TRUE(protocol.isSynchronized());
+  peers.ahead = CryptoNoteConnectionContext{};
+  peers.ahead.m_connection_id.data[0] = 2;
+  ASSERT_TRUE(protocol.process_payload_sync_data(genesis, peers.ahead, true));
+  protocol.onConnectionClosed(peers.peer);
+  EXPECT_FALSE(protocol.isSynchronized());
+  protocol.on_idle();
+  EXPECT_FALSE(protocol.isSynchronized());
+  protocol.onConnectionClosed(peers.ahead);
+  EXPECT_EQ(observer.transitions, 3u);
+  ASSERT_TRUE(protocol.removeObserver(&observer));
+  ASSERT_TRUE(core.deinit());
+}
+
+TEST(CompactChain,RewardMaturityUsesOriginAndSpendHeight) {
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const auto currency = CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(15).currency();
+  System::Dispatcher dispatcher;
+  Core core(currency, nullptr, logger, dispatcher);
+  auto& chain = core.get_blockchain_storage();
+  const uint32_t origin = 14;
+  const uint64_t maturity = origin + currency.minedMoneyUnlockWindow();
+  const auto firstUnlocked = static_cast<uint32_t>(maturity + 1 - currency.lockedTxAllowedDeltaBlocks());
+  EXPECT_FALSE(chain.isOutputUnlocked(0, origin, 0, firstUnlocked - 1));
+  EXPECT_TRUE(chain.isOutputUnlocked(0, origin, 0, firstUnlocked));
+  EXPECT_FALSE(chain.isOutputUnlocked(maturity + 1, origin, 0, firstUnlocked));
+  EXPECT_TRUE(chain.isOutputUnlocked(0, origin, 1, firstUnlocked - 1));
+  EXPECT_TRUE(chain.isOutputUnlocked(0, 0, 0, firstUnlocked - 1));
+  EXPECT_TRUE(chain.isOutputUnlocked(0, 1, 0, 14));
+}
+
 TEST(CompactChain,V2AndHiddenTransfersShareBlocksAndRecover){
   Logging::ConsoleLogger logger(Logging::ERROR);
   const auto currency=CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(15)
@@ -369,13 +532,23 @@ TEST(CompactChain,V2AndHiddenTransfersShareBlocksAndRecover){
   ASSERT_TRUE(core->deinit());
 }
 TEST(CompactChain,BlockVerifyBudgetTemplateAndAdmissionCooldown){
+  struct CountingCore : Core {
+    using Core::Core;
+    mutable std::atomic<unsigned> workerChecks{0};
+    mutable std::atomic<uint32_t> lastWorkerHeight{0};
+    bool prevalidateBlockProofOfWork(const Block& b, PrevalidatedBlockProof& proof) const override {
+      ++workerChecks;
+      lastWorkerHeight = get_block_height(b);
+      return Core::prevalidateBlockProofOfWork(b, proof);
+    }
+  };
   Logging::ConsoleLogger logger(Logging::ERROR);
   const auto currency=CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(15)
       .compactPqBlockVerifyBudget(1).currency();
   auto path=std::filesystem::temp_directory_path()/(std::string("compact-budget-")+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   ASSERT_TRUE(std::filesystem::create_directory(path));
   CoreConfig config;config.configFolder=path.string();MinerConfig minerConfig;System::Dispatcher dispatcher;
-  auto core=std::make_unique<Core>(currency,nullptr,logger,dispatcher);ASSERT_TRUE(core->init(config,minerConfig,false));
+  auto core=std::make_unique<CountingCore>(currency,nullptr,logger,dispatcher);ASSERT_TRUE(core->init(config,minerConfig,false));
   test_generator gen(currency);gen.setBlockchain(&core->get_blockchain_storage());AccountBase miner;miner.generate();
   const auto chain=currency.genesisBlockHash();Block genesis;ASSERT_TRUE(core->getBlockByHash(chain,genesis));
   std::vector<size_t> sizes;gen.addBlock(genesis,0,0,sizes,0);
@@ -443,16 +616,28 @@ TEST(CompactChain,BlockVerifyBudgetTemplateAndAdmissionCooldown){
   syncResponse.blocks.push_back({Common::asString(toBinaryArray(syncChild)),{}});
   ++syncResponse.current_blockchain_height;
   CryptoNoteProtocolHandler parallelHandler(currency,dispatcher,*core,nullptr,logger,2);
-  CryptoNoteConnectionContext replayContext{};
-  replayContext.m_state=CryptoNoteConnectionContext::state_synchronizing;
-  replayContext.m_requested_objects.insert(get_block_hash(syncBlock));
-  replayContext.m_requested_objects.insert(get_block_hash(syncChild));
-  replayContext.m_last_response_height=syncResponse.current_blockchain_height-1;
-  handled=false;
-  parallelHandler.handleCommand(true,NOTIFY_RESPONSE_GET_OBJECTS::ID,LevinProtocol::encode(syncResponse),
-      response,replayContext,handled);
-  ASSERT_TRUE(handled);
-  ASSERT_EQ(core->get_tail_id(),get_block_hash(syncChild));
+  for (bool checkpointChild : {false, true}) {
+    if (checkpointChild) {
+      core->get_blockchain_storage().rollbackBlockchainTo(syncHeight - 1);
+      Checkpoints anchors(logger);
+      ASSERT_TRUE(anchors.add_checkpoint(syncHeight + 1, Common::podToHex(get_block_hash(syncChild))));
+      core->set_checkpoints(std::move(anchors));
+    }
+    core->workerChecks = 0;
+    CryptoNoteConnectionContext replayContext{};
+    replayContext.m_state = CryptoNoteConnectionContext::state_synchronizing;
+    replayContext.m_requested_objects.insert(get_block_hash(syncBlock));
+    replayContext.m_requested_objects.insert(get_block_hash(syncChild));
+    replayContext.m_last_response_height = syncResponse.current_blockchain_height - 1;
+    handled = false;
+    parallelHandler.handleCommand(true, NOTIFY_RESPONSE_GET_OBJECTS::ID, LevinProtocol::encode(syncResponse),
+                                  response, replayContext, handled);
+    ASSERT_TRUE(handled);
+    ASSERT_EQ(core->get_tail_id(), get_block_hash(syncChild));
+    EXPECT_EQ(core->workerChecks.load(), checkpointChild ? 1u : 2u);
+    if (checkpointChild) EXPECT_EQ(core->lastWorkerHeight.load(), syncHeight);
+  }
+  core->set_checkpoints(Checkpoints(logger));
   timestamp+=step;
 
   Block liteBlock;
@@ -508,8 +693,15 @@ TEST(CompactChain,CompetingForkRestoresReserveAndHiddenInputs){
   uint64_t timestamp=static_cast<uint64_t>(std::time(nullptr))-86400;const auto step=currency.difficultyTarget()*10;
   const auto mirror=[&](Core& from,Core& to){
     Block block;if(!from.getBlockByHash(from.get_tail_id(),block))return false;
-    block_verification_context context{};to.handle_incoming_block(block,context,false,false);
-    return context.m_added_to_main_chain&&!context.m_verification_failed;
+    std::vector<BinaryArray> bodies;
+    for (const auto& id : block.transactionHashes) {
+      Transaction tx;
+      if (!from.getTransaction(id, tx, false)) return false;
+      bodies.push_back(toBinaryArray(tx));
+    }
+    block_verification_context context{};
+    to.acceptNetworkBlock(block, bodies, nullptr, context, false);
+    return context.m_added_to_main_chain && !context.m_verification_failed;
   };
   for(unsigned i=0;i<14;++i){ASSERT_TRUE(mine(*left,currency,gen,miner,timestamp));timestamp+=step;ASSERT_TRUE(mirror(*left,*right));}
   Block first;ASSERT_TRUE(left->getBlockByHash(left->getBlockIdByHeight(1),first));
@@ -519,9 +711,31 @@ TEST(CompactChain,CompetingForkRestoresReserveAndHiddenInputs){
   PqInputAuth minerAuth;minerAuth.spendPub=miner.pqSpendPk();minerAuth.spendSk=miner.pqSpendSk();
   const auto owner=derivePqWalletKeys(CryptoPQ::SeedMaster{{91}});
   const auto deposit=buildCompactPqTransaction({funding},{{{owner.viewPub,owner.spendPub,amount/2,0},true},{{owner.viewPub,owner.spendPub,amount-amount/2-fee,0},true}},{minerAuth},chain,fee);
-  ASSERT_TRUE(admit(*left,deposit));ASSERT_TRUE(admit(*right,deposit));
-  ASSERT_TRUE(mine(*left,currency,gen,miner,timestamp,{deposit}));timestamp+=step;ASSERT_TRUE(mirror(*left,*right));
+  ASSERT_TRUE(admit(*left,deposit));
+  // The receiving node first sees this transaction inside the accepted block.
+  ASSERT_EQ(right->getPoolTransactionsCount(), 0u);
+  struct PoolReader : ICoreObserver {
+    explicit PoolReader(Core& core) : core(core) {}
+    Core& core;
+    std::future<size_t> count;
+    unsigned updates = 0;
+    void blockchainUpdated() override {
+      if (++updates != 1) return;
+      count = std::async(std::launch::async, [this] { return core.getPoolTransactionsCount(); });
+      // An independent pool reader must be able to finish inside the callback.
+      EXPECT_EQ(count.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    }
+  } observer(*right);
+  ASSERT_TRUE(mine(*left,currency,gen,miner,timestamp,{deposit}));timestamp+=step;
+  ASSERT_TRUE(right->addObserver(&observer));
+  const bool applied = mirror(*left, *right);
+  EXPECT_FALSE(mirror(*left, *right));
+  ASSERT_TRUE(right->removeObserver(&observer));
+  ASSERT_TRUE(applied);
+  ASSERT_EQ(observer.updates, 1u);
+  ASSERT_EQ(observer.count.get(), 0u);
   ASSERT_EQ(reserve(*left),amount-fee);ASSERT_EQ(reserve(*right),amount-fee);
+  ASSERT_EQ(right->getPoolTransactionsCount(), 0u);
   const auto forkParent=left->get_tail_id();
   auto a=receive(deposit,0,owner,chain),b=receive(deposit,1,owner,chain);
   PqInputAuth auth;auth.spendPub=owner.spendPub;auth.spendSk=owner.spendSk;

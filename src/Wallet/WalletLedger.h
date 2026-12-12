@@ -46,6 +46,20 @@
 
 namespace CryptoNote {
 
+class Currency;
+
+struct PqBalanceAmounts {
+  uint64_t available = 0;
+  uint64_t locked = 0;
+};
+
+struct PqBatchBalanceSnapshot {
+  PqBalanceAmounts aggregate;
+  std::vector<PqBalanceAmounts> balances;
+  Crypto::Hash outputsDigest{};
+  uint32_t scannedHeight = 0;
+};
+
 // PQ_PRIMARY_DEPOSIT (the "primary, not a deposit" sentinel) is defined in
 // PqTransactionBuilder.h, alongside PqSpendInput, and reused here.
 
@@ -67,6 +81,7 @@ struct PqWalletOutput {
   uint32_t      height = 0;       // block height the output was received at
   uint64_t      unlockHeight = 0; // per-output spend lock (0 = none); consensus
                                   // rejects spends before this height
+  bool          observedTransfer = false; // observed directly from a non-coinbase transaction
   bool          spent = false;
   uint32_t      spentHeight = 0;  // height the spend was seen at (when spent)
   Crypto::Hash  spentTxid{};      // the tx that spent it (to undo a dropped/reorged spend)
@@ -117,6 +132,8 @@ public:
   // how many subaddress indices T to try. Idempotent and cheap to re-call as the
   // deposit count grows.
   void setDepositConfig(PqDepositScheme scheme, uint32_t depositCount);
+  // The owning wallet holds this network configuration for the entire ledger lifetime.
+  void setMaturityPolicy(const Currency& currency) { m_currency = &currency; }
 #ifdef DISCRETE_COMPACT_PQ
   void setCompactChainId(const Crypto::Hash& chain) { m_compactChainId = chain; m_compactConfigured = true; }
   // Includes public and hidden funds for the compact builder. The established
@@ -144,6 +161,9 @@ public:
   // height. This is the sum of spendableInputs(); balance() minus this is the
   // amount still locked.
   uint64_t spendableBalance() const;
+
+  // Requested buckets and the aggregate share one output traversal and scan height.
+  PqBatchBalanceSnapshot batchBalanceSnapshot(const std::vector<uint32_t>& buckets) const;
 
   // Unspent balance attributed to one deposit index (confirmed + pending; for
   // walletd attribution).
@@ -207,6 +227,7 @@ public:
   // stored (they are re-supplied at construction from the wallet seed).
   void save(std::ostream& os) const;
   void load(std::istream& is);
+  void clearScanCache();
 
   static constexpr uint32_t UNCONFIRMED_HEIGHT = 0xFFFFFFFFu;
 
@@ -214,6 +235,9 @@ private:
   // Grow m_depositSpendPubs to cover [0, count) deposit keys (AggregatedMultikey
   // only). Incremental: derives only the keys not yet cached.
   void ensureDepositKeys(uint32_t count);
+
+  bool isSpendable(const PqWalletOutput& output) const;
+  const Currency* m_currency = nullptr;
 
   CryptoPQ::PqScanKeys   m_scanKeys;
   CryptoPQ::DsaPublicKey m_spendPub;
