@@ -31,6 +31,7 @@
 #include <numeric>
 #include <set>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -2469,6 +2470,24 @@ uint64_t WalletGreen::pqSpendableBalance(const std::string& address) const {
     return 0;
   }
   return m_pqConsumer->lockLedger()->depositSpendableBalance(bucket);
+}
+
+PqBatchBalanceSnapshot WalletGreen::pqBalances(const std::vector<std::string>& addresses) const {
+  if (!m_pqConsumer) {
+    throw std::invalid_argument("Balance snapshot unavailable");
+  }
+  std::vector<uint32_t> buckets;
+  std::unordered_set<uint32_t> unique;
+  buckets.reserve(addresses.size());
+  unique.reserve(addresses.size());
+  for (const auto& address : addresses) {
+    uint32_t bucket = 0;
+    if (!pqResolveAddressBucket(address, bucket) || !unique.insert(bucket).second) {
+      throw std::system_error(make_error_code(error::BAD_ADDRESS), "Unknown or duplicate balance address");
+    }
+    buckets.push_back(bucket);
+  }
+  return m_pqConsumer->batchBalanceSnapshot(buckets);
 }
 
 std::vector<PqSpendInput> WalletGreen::pqSpendableInputs() const {

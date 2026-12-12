@@ -78,6 +78,7 @@ public:
 
   LockedLedger lockLedger() { return LockedLedger(m_mutex, m_state); }
   PqBalanceSnapshot balanceSnapshot() const;
+  PqBatchBalanceSnapshot batchBalanceSnapshot(const std::vector<uint32_t>& buckets) const;
   std::optional<PqWalletTransaction> historyEntry(size_t index) const;
   std::optional<PqWalletTransaction> historyEntry(const Crypto::Hash& id) const;
   std::vector<PqWalletTransaction> historySnapshot() const;

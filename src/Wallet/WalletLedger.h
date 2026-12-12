@@ -48,6 +48,18 @@ namespace CryptoNote {
 
 class Currency;
 
+struct PqBalanceAmounts {
+  uint64_t available = 0;
+  uint64_t locked = 0;
+};
+
+struct PqBatchBalanceSnapshot {
+  PqBalanceAmounts aggregate;
+  std::vector<PqBalanceAmounts> balances;
+  Crypto::Hash outputsDigest{};
+  uint32_t scannedHeight = 0;
+};
+
 // PQ_PRIMARY_DEPOSIT (the "primary, not a deposit" sentinel) is defined in
 // PqTransactionBuilder.h, alongside PqSpendInput, and reused here.
 
@@ -149,6 +161,9 @@ public:
   // height. This is the sum of spendableInputs(); balance() minus this is the
   // amount still locked.
   uint64_t spendableBalance() const;
+
+  // Requested buckets and the aggregate share one output traversal and scan height.
+  PqBatchBalanceSnapshot batchBalanceSnapshot(const std::vector<uint32_t>& buckets) const;
 
   // Unspent balance attributed to one deposit index (confirmed + pending; for
   // walletd attribution).

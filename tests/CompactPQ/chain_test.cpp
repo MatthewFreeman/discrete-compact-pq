@@ -130,6 +130,11 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   consumer.lockLedger()->setCompactChainId(chain);consumer.lockLedger()->setDepositConfig(PqDepositScheme::SingleKeyIndex,0);
   std::vector<std::unique_ptr<ITransactionReader>> pending;pending.push_back(createTransactionPrefix(deposit));
   ASSERT_FALSE(consumer.onPoolUpdated(pending,{}));EXPECT_EQ(consumer.lockLedger()->pendingBalance(),amount-fee);
+  const auto pendingBalances = consumer.batchBalanceSnapshot({44});
+  ASSERT_EQ(pendingBalances.balances.size(), 1u);
+  EXPECT_EQ(pendingBalances.aggregate.available, 0u);
+  EXPECT_EQ(pendingBalances.aggregate.locked, amount - fee);
+  EXPECT_EQ(pendingBalances.balances[0].locked, amount / 2);
   EXPECT_TRUE(consumer.lockLedger()->compactSpendableInputs().empty());
   bool found=false;for(const auto& tx:core->getMemoryPool())if(tx.id==getObjectHash(deposit)){EXPECT_EQ(tx.fee,fee);found=true;}EXPECT_TRUE(found);
   ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp,{deposit}));timestamp+=step;EXPECT_EQ(reserve(*core),amount-fee);
@@ -184,6 +189,13 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   // the ledger keeps its confirmed effects and stops tracking it as pooled.
   ASSERT_FALSE(consumer.onPoolUpdated({}, {getObjectHash(deposit)}));EXPECT_EQ(consumer.lockLedger()->pendingBalance(),0u);
   EXPECT_EQ(consumer.lockLedger()->depositBalance(44),amount/2);EXPECT_EQ(consumer.lockLedger()->unattributedBalance(),amount-amount/2-fee);
+  const auto confirmedBalances = consumer.batchBalanceSnapshot({44});
+  ASSERT_EQ(confirmedBalances.balances.size(), 1u);
+  EXPECT_EQ(confirmedBalances.scannedHeight, 15u);
+  EXPECT_EQ(confirmedBalances.aggregate.available, amount - fee);
+  EXPECT_EQ(confirmedBalances.aggregate.locked, 0u);
+  EXPECT_EQ(confirmedBalances.balances[0].available, amount / 2);
+  EXPECT_NE(pendingBalances.outputsDigest, confirmedBalances.outputsDigest);
   EXPECT_TRUE(consumer.lockLedger()->spendableInputs().empty());ASSERT_EQ(consumer.lockLedger()->compactSpendableInputs().size(),2u);
   std::stringstream state;consumer.lockLedger()->save(state);const auto cache=state.str();ASSERT_EQ(static_cast<uint8_t>(cache[0]),9u);
   WalletLedger restored(pqTrackingKeys(recipient));restored.setCompactChainId(chain);restored.load(state);restored.setDepositConfig(PqDepositScheme::SingleKeyIndex,0);
@@ -285,6 +297,10 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   restored.rollbackToHeight(transferHeight);EXPECT_EQ(restored.balance(),amount-fee);EXPECT_EQ(restored.compactSpendableInputs().size(),2u);
   ASSERT_TRUE(restored.processTransaction(transfer,getObjectHash(transfer),transferHeight));
   consumer.onBlockchainDetach(15);EXPECT_EQ(consumer.lockLedger()->balance(),0u);
+  const auto detachedBalances = consumer.batchBalanceSnapshot({44});
+  EXPECT_LT(detachedBalances.scannedHeight, confirmedBalances.scannedHeight);
+  EXPECT_EQ(detachedBalances.aggregate.available, 0u);
+  EXPECT_EQ(detachedBalances.aggregate.locked, 0u);
   ASSERT_FALSE(consumer.onPoolUpdated(pending,{}));EXPECT_EQ(consumer.lockLedger()->pendingBalance(),amount-fee);
   ASSERT_FALSE(consumer.onPoolUpdated({}, {getObjectHash(deposit)}));EXPECT_EQ(consumer.lockLedger()->balance(),0u);
   // Reopen the real database before spending its hidden output.

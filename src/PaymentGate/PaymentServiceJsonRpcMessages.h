@@ -294,6 +294,28 @@ struct GetPqBalance {
   };
 };
 
+struct GetPqBalances {
+  struct Request {
+    std::vector<std::string> addresses;
+    void serialize(CryptoNote::ISerializer& serializer);
+  };
+  struct Balance {
+    std::string address;
+    uint64_t availableBalance = 0;
+    uint64_t lockedAmount = 0;
+    void serialize(CryptoNote::ISerializer& serializer);
+  };
+  struct Response {
+    std::vector<Balance> balances;
+    std::string outputsDigest;
+    uint64_t availableBalance = 0;
+    uint64_t lockedAmount = 0;
+    uint32_t scannedHeight = 0;
+    bool pqEnabled = false;
+    void serialize(CryptoNote::ISerializer& serializer);
+  };
+};
+
 // Register this wallet's PQ identity for free via an anti-spam-PoW TX_FREE_REG
 // (no funds required). Returns the registration transaction hash; poll
 // getPqAccountStatus until it confirms. Mirrors simplewallet's `pq_register`.

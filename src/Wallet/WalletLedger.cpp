@@ -18,9 +18,12 @@
 #include "WalletLedger.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <istream>
+#include <limits>
 #include <ostream>
+#include <stdexcept>
 
 #include "CryptoNoteConfig.h"
 #include "CryptoNoteCore/Currency.h"
@@ -515,6 +518,55 @@ uint64_t WalletLedger::depositBalance(uint32_t depositIndex) const {
     }
   }
   return total;
+}
+
+PqBatchBalanceSnapshot WalletLedger::batchBalanceSnapshot(const std::vector<uint32_t>& buckets) const {
+  PqBatchBalanceSnapshot result;
+  result.scannedHeight = m_lastScannedHeight;
+  result.balances.resize(buckets.size());
+  std::unordered_map<uint32_t, size_t> positions;
+  positions.reserve(buckets.size());
+  for (size_t i = 0; i < buckets.size(); ++i) {
+    if (!positions.emplace(buckets[i], i).second) {
+      throw std::invalid_argument("Duplicate balance bucket");
+    }
+  }
+  const auto add = [](uint64_t& sum, uint64_t amount) {
+    if (amount > std::numeric_limits<uint64_t>::max() - sum) {
+      throw std::overflow_error("Balance overflow");
+    }
+    sum += amount;
+  };
+  for (const auto& output : m_outputs) {
+    // A balance can remain equal when one output is spent and another arrives.
+    // This bounded change detector is read-only and grants no spend authority.
+    std::array<uint8_t, 96> identity{};
+    std::memcpy(identity.data(), result.outputsDigest.data, 32);
+    std::memcpy(identity.data() + 32, output.txid.data, 32);
+    size_t position = 64;
+    const auto append = [&](uint64_t value, size_t bytes) {
+      for (size_t i = 0; i < bytes; ++i) {
+        identity[position++] = static_cast<uint8_t>(value);
+        value >>= 8;
+      }
+    };
+    append(output.outputIndex, 4);
+    append(output.amount, 8);
+    append(output.height, 4);
+    append(output.unlockHeight, 8);
+    append(output.depositIndex, 4);
+    append(output.spent ? 1 : 0, 1);
+    result.outputsDigest = Crypto::cn_fast_hash(identity.data(), position);
+    if (output.spent) continue;
+    const bool available = isSpendable(output);
+    add(available ? result.aggregate.available : result.aggregate.locked, output.amount);
+    const auto bucket = positions.find(output.depositIndex);
+    if (bucket != positions.end() && output.depositIndex != PQ_UNATTRIBUTED_DEPOSIT) {
+      auto& balance = result.balances[bucket->second];
+      add(available ? balance.available : balance.locked, output.amount);
+    }
+  }
+  return result;
 }
 
 uint64_t WalletLedger::depositSpendableBalance(uint32_t depositIndex) const {

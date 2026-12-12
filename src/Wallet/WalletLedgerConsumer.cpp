@@ -138,6 +138,11 @@ PqBalanceSnapshot WalletLedgerConsumer::balanceSnapshot() const {
   return {available, pending, m_state.balance() - available - pending, m_state.lastScannedHeight()};
 }
 
+PqBatchBalanceSnapshot WalletLedgerConsumer::batchBalanceSnapshot(const std::vector<uint32_t>& buckets) const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return m_state.batchBalanceSnapshot(buckets);
+}
+
 void WalletLedgerConsumer::restoreKnownPoolTxIdsFromState() {
   std::lock_guard<std::mutex> lock(m_mutex);
   rebuildKnownPoolTxIds();
