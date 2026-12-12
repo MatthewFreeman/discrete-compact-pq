@@ -1,0 +1,24 @@
+--- a/external/liboqs/src/sig/ml_dsa/sig_ml_dsa.h
++++ b/external/liboqs/src/sig/ml_dsa/sig_ml_dsa.h
+@@ -22,6 +22,8 @@
+ #define OQS_SIG_ml_dsa_65_length_public_key 1952
+ #define OQS_SIG_ml_dsa_65_length_secret_key 4032
+ #define OQS_SIG_ml_dsa_65_length_signature 3309
++#define OQS_SIG_ml_dsa_65_length_keypair_seed 32
++OQS_API OQS_STATUS OQS_SIG_ml_dsa_65_keypair_derand(uint8_t *public_key, uint8_t *secret_key, const uint8_t *seed);
+ 
+ OQS_SIG *OQS_SIG_ml_dsa_65_new(void);
+ OQS_API OQS_STATUS OQS_SIG_ml_dsa_65_keypair(uint8_t *public_key, uint8_t *secret_key);
+--- a/external/liboqs/src/sig/ml_dsa/sig_ml_dsa_65.c
++++ b/external/liboqs/src/sig/ml_dsa/sig_ml_dsa_65.c
+@@ -34,3 +34,10 @@
+ extern int PQCP_MLDSA_NATIVE_MLDSA65_C_keypair_oqs(uint8_t *pk, uint8_t *sk);
++extern int PQCP_MLDSA_NATIVE_MLDSA65_C_keypair_internal(uint8_t *pk, uint8_t *sk, const uint8_t *seed);
++
++OQS_API OQS_STATUS OQS_SIG_ml_dsa_65_keypair_derand(
++    uint8_t *public_key, uint8_t *secret_key, const uint8_t *seed) {
++	return (OQS_STATUS) PQCP_MLDSA_NATIVE_MLDSA65_C_keypair_internal(public_key, secret_key, seed);
++}
++
+ extern int PQCP_MLDSA_NATIVE_MLDSA65_C_signature_oqs(uint8_t *sig, size_t *siglen, const uint8_t *m, size_t mlen, const uint8_t *ctx, size_t ctxlen, const uint8_t *sk);
+ extern int PQCP_MLDSA_NATIVE_MLDSA65_C_verify_oqs(const uint8_t *sig, size_t siglen, const uint8_t *m, size_t mlen, const uint8_t *ctx, size_t ctxlen, const uint8_t *pk);
