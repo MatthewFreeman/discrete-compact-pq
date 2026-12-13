@@ -326,7 +326,7 @@ void LMDBBlockchainDB::abortTxn() {
 
 // ─── resizeMap ────────────────────────────────────────────────────────────
 
-void LMDBBlockchainDB::resizeMap() {
+bool LMDBBlockchainDB::resizeMap() {
   assert(!m_writeTxn && !m_parentWriteTxn && "resizeMap called with active write txn");
   MDB_envinfo info{};
   checkRc(mdb_env_info(m_env, &info), "resizeMap:info");
@@ -339,10 +339,17 @@ void LMDBBlockchainDB::resizeMap() {
   if (info.me_mapsize > (std::numeric_limits<size_t>::max)() - growth) {
     throw std::overflow_error("LMDB map size overflow");
   }
-  checkRc(mdb_env_set_mapsize(m_env, info.me_mapsize + growth), "resizeMap");
+  const int rc = mdb_env_set_mapsize(m_env, info.me_mapsize + growth);
+#ifdef _WIN32
+  if (rc == ERROR_DISK_FULL || rc == ERROR_HANDLE_DISK_FULL) {
+    return false;
+  }
+#endif
+  checkRc(rc, "resizeMap");
+  return true;
 }
 
-void LMDBBlockchainDB::growMapIfNeeded(double threshold) {
+bool LMDBBlockchainDB::growMapIfNeeded(double threshold) {
   assert(!m_writeTxn && !m_parentWriteTxn && "growMapIfNeeded called with active write txn");
   MDB_envinfo info{};
   checkRc(mdb_env_info(m_env, &info), "growMapIfNeeded:info");
@@ -356,11 +363,12 @@ void LMDBBlockchainDB::growMapIfNeeded(double threshold) {
     // On large maps, a percentage alone would reserve gigabytes or trigger
     // consecutive growth steps even when there is ample space in the map.
     if (usedPages < totalPages && totalPages - usedPages > WINDOWS_MAP_LOW_WATER / stat.ms_psize) {
-      return;
+      return true;
     }
 #endif
-    resizeMap();
+    return resizeMap();
   }
+  return true;
 }
 
 void LMDBBlockchainDB::setFastSyncMode(bool enable) {

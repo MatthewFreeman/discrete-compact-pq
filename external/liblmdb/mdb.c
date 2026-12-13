@@ -2918,6 +2918,10 @@ mdb_txn_begin(MDB_env *env, MDB_txn *parent, unsigned int flags, MDB_txn **ret)
 	MDB_ntxn *ntxn;
 	int rc, size, tsize;
 
+#ifdef _WIN32
+	if (!env->me_map)
+		return MDB_PANIC;
+#endif
 	flags &= MDB_TXN_BEGIN_FLAGS;
 	flags |= env->me_flags & MDB_WRITEMAP;
 
@@ -4214,10 +4218,17 @@ mdb_env_set_mapsize(MDB_env *env, size_t size)
 	/* If env is already open, caller is responsible for making
 	 * sure there are no active txns.
 	 */
+#ifdef _WIN32
+	if (env->me_flags & MDB_FATAL_ERROR)
+		return MDB_PANIC;
+#endif
 	if (env->me_map) {
 		int rc;
 		MDB_meta *meta;
 		void *old;
+#ifdef _WIN32
+		size_t oldsize = env->me_mapsize;
+#endif
 		if (env->me_txn)
 			return EINVAL;
 		meta = mdb_env_pick_meta(env);
@@ -4229,12 +4240,28 @@ mdb_env_set_mapsize(MDB_env *env, size_t size)
 			if (size < minsize)
 				size = minsize;
 		}
-		munmap(env->me_map, env->me_mapsize);
-		env->me_mapsize = size;
 		old = (env->me_flags & MDB_FIXEDMAP) ? env->me_map : NULL;
+#ifdef _WIN32
+		if (!UnmapViewOfFile(env->me_map))
+			return ErrCode();
+		env->me_map = NULL;
+#else
+		munmap(env->me_map, env->me_mapsize);
+#endif
+		env->me_mapsize = size;
 		rc = mdb_env_map(env, old);
-		if (rc)
+		if (rc) {
+#ifdef _WIN32
+			/* Windows can reject file extension after we unmap the old view.
+			 * Restore that view before reporting the resize error. */
+			env->me_mapsize = oldsize;
+			if (mdb_env_map(env, old)) {
+				env->me_flags |= MDB_FATAL_ERROR;
+				return MDB_PANIC;
+			}
+#endif
 			return rc;
+		}
 	}
 	env->me_mapsize = size;
 	if (env->me_psize)
@@ -9916,6 +9943,10 @@ mdb_env_stat(MDB_env *env, MDB_stat *arg)
 
 	if (env == NULL || arg == NULL)
 		return EINVAL;
+#ifdef _WIN32
+	if (!env->me_map)
+		return MDB_PANIC;
+#endif
 
 	meta = mdb_env_pick_meta(env);
 
@@ -9929,6 +9960,10 @@ mdb_env_info(MDB_env *env, MDB_envinfo *arg)
 
 	if (env == NULL || arg == NULL)
 		return EINVAL;
+#ifdef _WIN32
+	if (!env->me_map)
+		return MDB_PANIC;
+#endif
 
 	meta = mdb_env_pick_meta(env);
 	arg->me_mapaddr = meta->mm_address;

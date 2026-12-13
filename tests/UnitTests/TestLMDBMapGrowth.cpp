@@ -59,16 +59,16 @@ protected:
 };
 
 TEST_F(LMDBMapGrowth, PreemptiveGrowthLeavesRoomWithoutAnotherResize) {
-  db.growMapIfNeeded();
+  ASSERT_TRUE(db.growMapIfNeeded());
   const size_t grown = expectedMapAfterGrowth(FIXTURE_MAP_SIZE);
   expectMapSize(grown);
 
-  db.growMapIfNeeded();
+  ASSERT_TRUE(db.growMapIfNeeded());
   expectMapSize(grown);
 #ifdef _WIN32
   // Satisfy the ratio check regardless of the fixture size. The absolute
   // headroom threshold must still prevent another disk allocation.
-  db.growMapIfNeeded(0.0);
+  ASSERT_TRUE(db.growMapIfNeeded(0.0));
   expectMapSize(grown);
 #endif
 
@@ -94,7 +94,7 @@ TEST_F(LMDBMapGrowth, MapFullCanBeAbortedResizedAndRetried) {
   std::vector<uint8_t> read;
   EXPECT_FALSE(db.getBlockData(2, read));
 
-  db.resizeMap();
+  ASSERT_TRUE(db.resizeMap());
   expectMapSize(expectedMapAfterGrowth(full));
   db.beginWriteTxn();
   ASSERT_TRUE(db.putBlockData(2, payload.data(), payload.size()));
@@ -107,5 +107,32 @@ TEST_F(LMDBMapGrowth, MapFullCanBeAbortedResizedAndRetried) {
   ASSERT_TRUE(db.getBlockData(1, read));
   EXPECT_EQ(14 * MIB, read.size());
 }
+
+#ifdef _WIN64
+TEST_F(LMDBMapGrowth, RejectedWindowsResizePreservesTheOpenMap) {
+  // The sign bit makes the Win32 file offset invalid, regardless of free space.
+  constexpr size_t invalidSize = size_t{1} << 63;
+  const int resizeError = mdb_env_set_mapsize(db.getEnv(), invalidSize);
+  ASSERT_NE(MDB_SUCCESS, resizeError);
+  ASSERT_NE(MDB_PANIC, resizeError);
+  expectMapSize(FIXTURE_MAP_SIZE);
+
+  std::vector<uint8_t> read;
+  ASSERT_TRUE(db.getBlockData(1, read));
+  EXPECT_EQ(std::vector<uint8_t>(14 * MIB, 0x42), read);
+
+  ASSERT_TRUE(db.growMapIfNeeded());
+  expectMapSize(expectedMapAfterGrowth(FIXTURE_MAP_SIZE));
+  const uint8_t value = 0x15;
+  db.beginWriteTxn();
+  ASSERT_TRUE(db.putBlockData(2, &value, sizeof(value)));
+  db.commitTxn();
+
+  db.close();
+  ASSERT_TRUE(db.open(path.string()));
+  ASSERT_TRUE(db.getBlockData(2, read));
+  EXPECT_EQ(std::vector<uint8_t>{value}, read);
+}
+#endif
 
 } // namespace
