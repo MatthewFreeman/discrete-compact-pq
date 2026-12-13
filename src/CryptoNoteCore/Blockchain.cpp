@@ -561,7 +561,7 @@ bool Blockchain::isSyncing() const {
 
 void Blockchain::beginBatchIfNeeded() {
   if (m_batchCount == 0) {
-    m_db.growMapIfNeeded();  // preemptively resize if >=80% full
+    m_db.growMapIfNeeded();
     bool shouldBeFast = isSyncing();
     // Reconcile MDB_NOSYNC state with the current sync status.
     // This also handles the case where a previous fast-mode batch was aborted
@@ -2882,7 +2882,7 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
     }
     logger(WARNING, BRIGHT_YELLOW) << "LMDB map full at height " << newHeight
       << "; batch aborted. Re-syncing from height " << m_db.getChainHeight()
-      << ". Map will be doubled on next block.";
+      << ". Growing the map before retry.";
     m_db.resizeMap();
     return false;
   } catch (const std::exception& e) {
@@ -3283,12 +3283,12 @@ void Blockchain::rollbackBlockchainTo(uint32_t height) {
       // Each removeLastBlock opens its own write txn; LMDB's copy-on-write
       // accumulates free pages inside the txn that aren't reclaimable until
       // commit, so deep rewinds can spill the map. Abort the partial txn,
-      // double the map, and retry the same block — the push path uses the
+      // grow the map, and retry the same block — the push path uses the
       // same dance for IBD map-full.
       m_db.abortTxn();
       logger(WARNING, BRIGHT_YELLOW) << "LMDB map full during rollback at height "
                                      << (m_db.getChainHeight() - 1)
-                                     << "; doubling map and retrying.";
+                                     << "; growing map and retrying.";
       m_db.resizeMap();
       removeLastBlock();
     }
