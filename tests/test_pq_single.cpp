@@ -954,7 +954,9 @@ TEST(PqSingleWallet, DepositMigrationAt256And257OutputsLeavesNothingBehind) {
 
     const PqDepositMigrationPlan plan = planPqDepositMigration(spendInputs(funded), req);
     EXPECT_EQ(plan.legacyInputs, n);
-    EXPECT_EQ(plan.batches, n == 256 ? std::vector<std::size_t>{256} : std::vector<std::size_t>{1, 256});
+    const std::vector<std::size_t> expected = n == 256 ? std::vector<std::size_t>{256}
+                                                       : std::vector<std::size_t>{1, 256};
+    EXPECT_EQ(plan.batches, expected);
     EXPECT_EQ(plan.unmigratedInputs, 0u);
     EXPECT_EQ(plan.unmigratedAmount, 0u);
     EXPECT_TRUE(plan.unmigratedReason.empty());
