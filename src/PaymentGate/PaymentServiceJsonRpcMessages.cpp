@@ -498,6 +498,24 @@ void ConsolidateOutputs::Response::serialize(CryptoNote::ISerializer& serializer
   serializer(fee, "fee");
 }
 
+void MigrateDeposit::Request::serialize(CryptoNote::ISerializer& serializer) {
+  serializer(address, "address");
+  serializer(fee, "fee");
+}
+
+void MigrateDeposit::Response::serialize(CryptoNote::ISerializer& serializer) {
+  serializer(transactionHash, "transactionHash");
+  serializer(inputs, "inputs");
+  serializer(amount, "amount");
+  serializer(fee, "fee");
+  serializer(transactions, "transactions");
+  serializer(remainingInputs, "remainingInputs");
+  serializer(remainingAmount, "remainingAmount");
+  serializer(unmigratedInputs, "unmigratedInputs");
+  serializer(unmigratedAmount, "unmigratedAmount");
+  serializer(unmigratedReason, "unmigratedReason");
+}
+
 void PrepareTransaction::Response::serialize(CryptoNote::ISerializer& serializer) {
   serializer(transactionHash, "transactionHash");
   serializer(transactionHex, "transactionHex");

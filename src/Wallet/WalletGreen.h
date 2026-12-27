@@ -123,6 +123,14 @@ public:
   PqConsolidationResult consolidatePqOutputs(const std::vector<std::string>& sourceAddresses = {},
                                              const std::string& destinationAddress = {},
                                              uint64_t fee = 0);
+  // Recovery mode (spec v0.6, section 12.3): move ONE deposit's legacy outputs to
+  // that deposit's own SINGLE route, one batch per call, without touching any
+  // other deposit. `address` (empty = primary) names the deposit. The plan is
+  // fixed by the deposit's outputs (see PqDepositMigrationRequest), so repeating
+  // the call, also after a failed relay, builds the next batch of the same plan
+  // until remainingInputs is 0 or only plan.unmigratedInputs are left.
+  PqDepositMigrationPlan pqDepositMigrationPlan(const std::string& address = {}, uint64_t fee = 0) const;
+  PqDepositMigrationResult migratePqDeposit(const std::string& address = {}, uint64_t fee = 0);
   const SentPaymentRecord* getPaymentProofs(const Crypto::Hash& txid) const;
   bool copyPaymentProofs(const Crypto::Hash& txid, SentPaymentRecord& record) const;
   Crypto::Hash importPaymentProofs(const std::string& bytes);
@@ -474,6 +482,7 @@ private:
   PqConsolidationRequest pqConsolidationRequest(const std::vector<std::string>& sourceAddresses,
                                                 const std::string& destinationAddress,
                                                 uint64_t fee) const;
+  PqDepositMigrationRequest pqDepositMigrationRequest(const std::string& address, uint64_t fee) const;
   mutable Logging::LoggerRef m_logger;
   bool m_stopped;
 

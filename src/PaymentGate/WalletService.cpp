@@ -1868,6 +1868,59 @@ std::error_code WalletService::consolidateOutputs(const ConsolidateOutputs::Requ
   return std::error_code();
 }
 
+std::error_code WalletService::migrateDeposit(const MigrateDeposit::Request& request,
+                                              MigrateDeposit::Response& response) {
+  try {
+    System::EventLock lk(readyEvent);
+    auto* gw = dynamic_cast<CryptoNote::WalletGreen*>(&wallet);
+    if (gw == nullptr || !gw->pqEnabled()) {
+      logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Deposit migration is unavailable for a non-PQ wallet";
+      return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
+    }
+    std::string address;
+    if (!request.address.empty()) {
+      address = canonicalizeAddressSelector(wallet, request.address);
+      if (!CryptoNote::validateAddress(address, currency)) {
+        logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Bad address: " << address;
+        return make_error_code(CryptoNote::error::BAD_ADDRESS);
+      }
+      if (!wallet.isMyAddress(address)) {
+        logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Address is not ours: " << address;
+        return make_error_code(CryptoNote::error::BAD_ADDRESS);
+      }
+    }
+    CryptoNote::PqDepositMigrationResult r = gw->migratePqDeposit(address, request.fee);
+    response.transactionHash = Common::podToHex(CryptoNote::getObjectHash(r.transaction.tx));
+    response.inputs = r.selected.size();
+    response.amount = r.amount;
+    response.fee = r.fee;
+    response.transactions = r.plan.batches.size();
+    response.remainingInputs = r.remainingInputs;
+    response.remainingAmount = r.remainingAmount;
+    response.unmigratedInputs = r.plan.unmigratedInputs;
+    response.unmigratedAmount = r.plan.unmigratedAmount;
+    response.unmigratedReason = r.plan.unmigratedReason;
+    logger(Logging::DEBUGGING) << "Deposit migration " << response.transactionHash << " has been sent";
+  } catch (const CryptoNote::PqSendError& e) {
+    logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while migrating a deposit: " << e.what();
+    switch (e.code) {
+      case CryptoNote::PqSendErrorCode::InsufficientFunds:
+        return make_error_code(CryptoNote::error::INSUFFICIENT_FUNDS);
+      case CryptoNote::PqSendErrorCode::RecoveryMode:
+        return make_error_code(CryptoNote::error::RECOVERY_MODE);
+      default:
+        return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+    }
+  } catch (std::system_error& x) {
+    logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while migrating a deposit: " << x.what();
+    return x.code();
+  } catch (std::exception& x) {
+    logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while migrating a deposit: " << x.what();
+    return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+  }
+  return std::error_code();
+}
+
 std::error_code WalletService::sendTransaction(const SendTransaction::Request& request, std::string& transactionHash,
                                                std::vector<std::string>& paymentProofs) {
   std::string ignoredTransactionHex;

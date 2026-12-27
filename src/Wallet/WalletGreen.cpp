@@ -2825,6 +2825,90 @@ PqConsolidationResult WalletGreen::consolidatePqOutputs(const std::vector<std::s
   return result;
 }
 
+PqDepositMigrationRequest WalletGreen::pqDepositMigrationRequest(const std::string& address,
+                                                                uint64_t fee) const {
+  PqDepositMigrationRequest req;
+  req.explicitFee = fee;
+  std::memcpy(req.genesisId.data(), m_currency.genesisBlockHash().data, req.genesisId.size());
+  req.signingHeight = pqSigningHeight();
+  req.upgradeHeights = m_currency.pqUpgradeHeights();
+  // A canary spend is known to the node only; take the earlier activation.
+  if (m_node.getPqRecoveryOnlyHeight() < req.upgradeHeights.recoveryOnly) {
+    req.upgradeHeights.recoveryOnly = m_node.getPqRecoveryOnlyHeight();
+  }
+  if (m_node.getPqSingleHeight() < req.upgradeHeights.single) {
+    req.upgradeHeights.single = m_node.getPqSingleHeight();
+  }
+  req.scheme = m_pqDepositScheme;
+  req.deposit = PQ_PRIMARY_DEPOSIT;
+  if (!address.empty() && !pqResolveAddressBucket(address, req.deposit)) {
+    throw std::system_error(make_error_code(error::BAD_ADDRESS),
+                            "address is not owned by this wallet: " + address);
+  }
+  return req;
+}
+
+PqDepositMigrationPlan WalletGreen::pqDepositMigrationPlan(const std::string& address, uint64_t fee) const {
+  throwIfNotInitialized();
+  throwIfStopped();
+  if (!pqEnabled()) {
+    throw std::runtime_error("Spending is unavailable for this wallet");
+  }
+  const PqDepositMigrationRequest req = pqDepositMigrationRequest(address, fee);
+  System::EventLock lk(m_readyEvent);
+  return planPqDepositMigration(m_pqConsumer->lockLedger()->spendableInputs(), req);
+}
+
+PqDepositMigrationResult WalletGreen::migratePqDeposit(const std::string& address, uint64_t fee) {
+  throwIfNotInitialized();
+  throwIfStopped();
+  if (!pqEnabled()) {
+    throw std::runtime_error("Spending is unavailable for this wallet");
+  }
+  CryptoPQ::SeedMaster seed = primarySeedMaster();
+  if (seed == CryptoPQ::SeedMaster{}) {
+    throw std::runtime_error("tracking wallet cannot spend");
+  }
+  PqWalletKeys keys = derivePqWalletKeys(seed);
+  const PqDepositMigrationRequest req = pqDepositMigrationRequest(address, fee);
+
+  // Build and reserve under the wallet lock, as consolidatePqOutputs does.
+  PqDepositMigrationResult result;
+  Crypto::Hash txid;
+  try {
+    System::EventLock lk(m_readyEvent);
+    result = buildPqDepositMigration(m_pqConsumer->lockLedger()->spendableInputs(), keys, req);
+    txid = getObjectHash(result.transaction.tx);
+    auto reader = createTransactionPrefix(result.transaction.tx);
+    m_pqConsumer->addUnconfirmedTransaction(*reader);
+  } catch (const PqSendError& e) {
+    m_logger(WARNING, BRIGHT_YELLOW) << "PQ deposit migration rejected: " << e.what();
+    throw;
+  }
+  m_logger(INFO) << "PQ deposit migration built and reserved: hash " << Common::podToHex(txid)
+                 << ", inputs " << result.selected.size()
+                 << ", remaining inputs " << result.remainingInputs
+                 << ", amount atomic units " << result.amount
+                 << ", fee atomic units " << result.fee;
+
+  // Relay OUTSIDE the lock; on failure roll the reservation back.
+  std::promise<std::error_code> promise;
+  auto future = promise.get_future();
+  m_node.relayTransaction(result.transaction.tx,
+                          [&promise](std::error_code ec) { promise.set_value(ec); });
+  std::error_code ec = future.get();
+  if (ec) {
+    m_logger(ERROR, BRIGHT_RED) << "PQ deposit migration relay failed: hash " << Common::podToHex(txid)
+                                << ", error " << ec.message() << " (" << ec.value()
+                                << "); rolling back ledger reservation";
+    System::EventLock lk(m_readyEvent);
+    m_pqConsumer->removeUnconfirmedTransaction(txid);
+    throw std::system_error(ec, "failed to relay migration transaction");
+  }
+  m_logger(INFO) << "PQ deposit migration relay accepted: " << Common::podToHex(txid);
+  return result;
+}
+
 PqSendResult WalletGreen::preparePqTransfer(const std::vector<PqSendOutput>& recipients,
                                             uint64_t fee, uint64_t unlockHeight,
                                             const std::vector<uint8_t>& extra,

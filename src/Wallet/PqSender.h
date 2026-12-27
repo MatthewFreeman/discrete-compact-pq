@@ -207,6 +207,70 @@ PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
                              const PqWalletKeys& keys,
                              const PqRescueRequest& req);
 
+// Deposit migration (spec v0.6, section 12.3, for service wallets): after
+// RECOVERY_ONLY, move ONE deposit's legacy outputs to that same deposit's own
+// SINGLE route (its v2 address), with one xi-proof per transaction. Unlike the
+// all-wallet rescue above it never touches another deposit's outputs, never
+// links two deposit keys, and never moves value off the deposit, so each
+// deposit's balance and attribution survive the migration.
+//
+// The batching is a pure function of the deposit's spendable legacy outputs, so
+// every call (and every retry after a failed relay) builds the next batch of the
+// same plan, and the plan says up front what it will leave behind:
+//   * a transaction takes at most kMaxRescueInputs outputs, so N outputs need
+//     k = ceil(N / kMaxRescueInputs) transactions, and no plan uses more;
+//   * each batch is the largest remaining output plus some of the smallest, so
+//     the value that pays the fees is spread over the batches, and the later
+//     batches are full;
+//   * among such plans it picks the one that delivers the most value to the
+//     deposit (searched exhaustively up to 8 transactions; past that, the
+//     greedy batch that keeps every later batch full is taken first);
+//   * outputs that together cannot pay a fee are reported as unmigrated, with
+//     their exact amount and the reason, and are never spent.
+struct PqDepositMigrationRequest {
+  uint64_t explicitFee = 0;          // 0 = the one-proof recovery fee floor
+  CryptoPQ::Hash256 genesisId{};
+  uint32_t signingHeight = 0;        // the height the transaction targets
+  PqUpgradeHeights upgradeHeights;   // recovery and SINGLE must be active at signingHeight
+  PqDepositScheme scheme = PqDepositScheme::AggregatedMultikey;
+  uint32_t deposit = PQ_PRIMARY_DEPOSIT;  // the bucket to migrate (PQ_PRIMARY_DEPOSIT = primary)
+};
+
+struct PqDepositMigrationPlan {
+  std::size_t legacyInputs = 0;      // the deposit's spendable legacy outputs
+  uint64_t legacyAmount = 0;         // their total value
+  uint64_t fee = 0;                  // per transaction
+  std::vector<std::size_t> batches;  // inputs per transaction, in the order calls build them
+  uint64_t migratedAmount = 0;       // reaches the deposit's SINGLE route, after every fee
+  std::size_t unmigratedInputs = 0;  // left as they are: they cannot pay a fee
+  uint64_t unmigratedAmount = 0;
+  std::string unmigratedReason;      // empty when nothing is left behind
+};
+
+struct PqDepositMigrationResult {
+  PqDepositMigrationPlan plan;       // the whole plan, this batch first
+  PqTransactionBuildResult transaction;
+  std::vector<PqSpendInput> selected;
+  uint64_t amount = 0;               // paid to the deposit's SINGLE route
+  uint64_t fee = 0;
+  std::size_t remainingInputs = 0;   // legacy outputs of this deposit left after this batch
+  uint64_t remainingAmount = 0;
+};
+
+// The SINGLE route of one of the wallet's own buckets: its policy, with the
+// subaddress index that the wallet attributes back to `deposit`.
+PqSendOutput pqDepositSingleRoute(const PqWalletKeys& keys, PqDepositScheme scheme, uint32_t deposit);
+
+PqDepositMigrationPlan planPqDepositMigration(const std::vector<PqSpendInput>& available,
+                                              const PqDepositMigrationRequest& req);
+
+// Builds the first batch of the plan. Throws RecoveryMode before recovery and
+// SINGLE are both active and while spending is paused, and InsufficientFunds when
+// the deposit has nothing that can pay a fee (the message gives the amount).
+PqDepositMigrationResult buildPqDepositMigration(const std::vector<PqSpendInput>& available,
+                                                 const PqWalletKeys& keys,
+                                                 const PqDepositMigrationRequest& req);
+
 enum class PqSendErrorCode {
   NoRecipients,
   ZeroAmount,

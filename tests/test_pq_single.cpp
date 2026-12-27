@@ -47,6 +47,7 @@
 #include "PqAddress.h"
 #include "PqTxType.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -736,6 +737,315 @@ TEST(PqSingleWallet, RescueCountsInputsLeftPastTheInputCap) {
   const PqRescueResult r = buildPqRescue(spendInputs(funded), w.me, req);
   EXPECT_EQ(r.selected.size(), kMaxRescueInputs);
   EXPECT_EQ(r.remainingInputs, 44u);
+}
+
+// --- Wallet: migrating one deposit in recovery mode -------------------------
+
+namespace {
+
+const uint64_t kMigrationFee = 1000;  // explicit, so "below the fee" is easy to build
+
+// A legacy output attributed to `deposit`, under the key the scheme spends it with.
+Funded depositLegacy(const WalletFixture& w, PqDepositScheme scheme, uint32_t deposit,
+                     uint64_t amount, uint32_t n) {
+  Funded f;
+  fillOutpoint(f, amount, n);
+  f.input.depositIndex = deposit;
+  const CryptoPQ::DsaPublicKey pub =
+      scheme == PqDepositScheme::SingleKeyIndex || deposit == PQ_PRIMARY_DEPOSIT
+          ? w.me.spendPub
+          : CryptoPQ::deriveDepositSpendKeys(w.me.seedMaster, deposit).first;
+  const CryptoPQ::Hash256 sc = CryptoPQ::spendCommit(pub, f.input.rho);
+  std::memcpy(f.resolved.spendCommit.data, sc.data(), 32);
+  return f;
+}
+
+PqDepositMigrationRequest migrationRequest(PqDepositScheme scheme, uint32_t deposit) {
+  PqDepositMigrationRequest req;
+  req.explicitFee = kMigrationFee;
+  req.genesisId = chain();
+  req.upgradeHeights = forkHeights(kFork, kRecoveryOnly);
+  req.signingHeight = kRecoveryOnly + P::PQ_RECOVERY_ACTIVATION_DEPTH;
+  req.scheme = scheme;
+  req.deposit = deposit;
+  return req;
+}
+
+uint64_t expectedRoute(PqDepositScheme scheme, uint32_t deposit) {
+  if (deposit == PQ_PRIMARY_DEPOSIT) return 0;
+  return scheme == PqDepositScheme::SingleKeyIndex ? deposit : uint64_t(deposit) + 1;
+}
+
+// The subaddress index of every output of `tx` paid to this wallet's SINGLE policy.
+std::vector<uint64_t> singleRoutes(const WalletFixture& w, const Transaction& tx) {
+  std::vector<CryptoPQ::InputRef> refs;
+  for (const auto& i : tx.inputs) {
+    const auto& in = boost::get<PqInput>(i);
+    CryptoPQ::InputRef r;
+    std::memcpy(r.prevTxid.data(), in.prevTxid.data, 32);
+    r.prevOutIndex = in.prevOutIndex;
+    refs.push_back(r);
+  }
+  const CryptoPQ::Hash256 ih = CryptoPQ::inputsHash(refs);
+  CryptoPQ::PqScanKeys keys = pqScanKeys(w.me);
+  keys.hasPolicy = true;
+  keys.policyHash = w.myPolicy;
+  std::vector<uint64_t> routes;
+  for (uint32_t i = 0; i < tx.outputs.size(); ++i) {
+    const auto& po = boost::get<PqOutput>(tx.outputs[i].target);
+    CryptoPQ::PqScanOutput so;
+    so.outputIndex = i;
+    so.amount = tx.outputs[i].amount;
+    std::memcpy(so.kemCt.data(), po.kemCt.data(), so.kemCt.size());
+    so.encPayload = po.encPayload;
+    std::memcpy(so.spendCommit.data(), po.spendCommit.data, 32);
+    const auto owned = CryptoPQ::scanPqOutput(keys, ih, so);
+    if (owned && owned->policy) routes.push_back(owned->subaddrIndexT);
+  }
+  return routes;
+}
+
+bool migrationAccepted(const PqDepositMigrationResult& r, const std::vector<Funded>& funded,
+                       const PqDepositMigrationRequest& req, std::string* why) {
+  PqSigningContext rc = pqSigningContextForHeight(req.signingHeight, req.upgradeHeights, chain());
+  rc.txType = TX_PQ_RECOVERY;
+  Built b{r.transaction.tx, resolvedFor(r.transaction.tx, funded)};
+  if (b.resolved.size() != r.transaction.tx.inputs.size()) {
+    if (why) *why = "an input is not one of the funded outputs";
+    return false;
+  }
+  return accepted(b, rc, why);
+}
+
+bool spends(const PqDepositMigrationResult& r, const Funded& f) {
+  return std::any_of(r.selected.begin(), r.selected.end(), [&f](const PqSpendInput& in) {
+    return in.prevTxid == f.input.prevTxid && in.prevOutIndex == f.input.prevOutIndex;
+  });
+}
+
+// What a later call sees: the funded set without what an earlier batch spent.
+std::vector<Funded> withoutSpent(const std::vector<Funded>& funded, const PqDepositMigrationResult& r) {
+  std::vector<Funded> out;
+  for (const auto& f : funded) {
+    if (!spends(r, f)) out.push_back(f);
+  }
+  return out;
+}
+
+uint64_t totalOf(const std::vector<Funded>& funded) {
+  uint64_t total = 0;
+  for (const auto& f : funded) total += f.input.amount;
+  return total;
+}
+
+// Runs the plan to the end, one call per batch as a wallet would, and checks that
+// every call builds the next batch of the first call's plan.
+void migrateToTheEnd(const WalletFixture& w, std::vector<Funded> funded,
+                     const PqDepositMigrationRequest& req, bool checkConsensus) {
+  const PqDepositMigrationPlan first = planPqDepositMigration(spendInputs(funded), req);
+  std::size_t batch = 0;
+  uint64_t delivered = 0;
+  while (batch < first.batches.size()) {
+    SCOPED_TRACE(batch);
+    const PqDepositMigrationPlan now = planPqDepositMigration(spendInputs(funded), req);
+    EXPECT_EQ(now.batches, std::vector<std::size_t>(first.batches.begin() + batch, first.batches.end()));
+    EXPECT_EQ(now.unmigratedInputs, first.unmigratedInputs);
+    EXPECT_EQ(now.unmigratedAmount, first.unmigratedAmount);
+    const PqDepositMigrationResult r = buildPqDepositMigration(spendInputs(funded), w.me, req);
+    ASSERT_EQ(r.selected.size(), first.batches[batch]);
+    EXPECT_EQ(r.fee, req.explicitFee);
+    EXPECT_EQ(r.transaction.tx.pqXiProofs.size(), 1u);
+    EXPECT_EQ(singleRoutes(w, r.transaction.tx),
+              std::vector<uint64_t>{expectedRoute(req.scheme, req.deposit)});
+    EXPECT_LE(toBinaryArray(r.transaction.tx).size(), P::MAX_PQ_TX_SIZE);
+    if (checkConsensus) {
+      std::string why;
+      EXPECT_TRUE(migrationAccepted(r, funded, req, &why)) << why;
+    }
+    delivered += r.amount;
+    funded = withoutSpent(funded, r);
+    ++batch;
+  }
+  EXPECT_EQ(delivered, first.migratedAmount);
+  std::vector<Funded> left;  // this deposit's legacy outputs still unspent
+  for (const auto& f : funded) {
+    if (!f.input.single && f.input.depositIndex == req.deposit) left.push_back(f);
+  }
+  EXPECT_EQ(left.size(), first.unmigratedInputs);
+  EXPECT_EQ(totalOf(left), first.unmigratedAmount);
+  if (!left.empty()) {
+    try {
+      buildPqDepositMigration(spendInputs(funded), w.me, req);
+      ADD_FAILURE() << "outputs that cannot pay a fee must not be spent";
+    } catch (const PqSendError& e) {
+      EXPECT_EQ(e.code, PqSendErrorCode::InsufficientFunds);
+    }
+  }
+}
+
+}  // namespace
+
+TEST(PqSingleWallet, DepositMigrationMovesOneDepositToItsOwnSingleRoute) {
+  WalletFixture w;
+  for (const auto scheme : {PqDepositScheme::SingleKeyIndex, PqDepositScheme::AggregatedMultikey}) {
+    SCOPED_TRACE(static_cast<int>(scheme));
+    const uint32_t a = scheme == PqDepositScheme::SingleKeyIndex ? 1 : 0;
+    const uint32_t b = a + 1;
+    const std::vector<Funded> funded = {
+        depositLegacy(w, scheme, a, 2000, 200), depositLegacy(w, scheme, b, 9000, 201),
+        depositLegacy(w, scheme, a, 3000, 202), depositLegacy(w, scheme, PQ_PRIMARY_DEPOSIT, 7000, 203),
+        depositLegacy(w, scheme, a, 4000, 204), depositLegacy(w, scheme, b, 8000, 205),
+        w.single(6000, 206)};
+    const PqDepositMigrationRequest req = migrationRequest(scheme, a);
+    const PqDepositMigrationResult r = buildPqDepositMigration(spendInputs(funded), w.me, req);
+    EXPECT_EQ(r.plan.legacyInputs, 3u);
+    EXPECT_EQ(r.plan.batches, std::vector<std::size_t>{3});
+    EXPECT_EQ(r.plan.unmigratedInputs, 0u);
+    ASSERT_EQ(r.selected.size(), 3u);
+    for (const auto& in : r.selected) {
+      EXPECT_FALSE(in.single);
+      EXPECT_EQ(in.depositIndex, a);
+    }
+    EXPECT_EQ(r.transaction.tx.txType, TX_PQ_RECOVERY);
+    EXPECT_EQ(r.transaction.tx.pqXiProofs.size(), 1u);  // one deposit, one key group
+    ASSERT_EQ(r.transaction.tx.outputs.size(), 1u);
+    EXPECT_EQ(r.amount, 9000u - kMigrationFee);
+    EXPECT_EQ(r.transaction.tx.outputs[0].amount, r.amount);
+    EXPECT_EQ(r.remainingInputs, 0u);
+    EXPECT_EQ(singleRoutes(w, r.transaction.tx), std::vector<uint64_t>{expectedRoute(scheme, a)});
+    EXPECT_EQ(w.ownLegacyOutputs(r.transaction.tx), 0u);
+    std::string why;
+    EXPECT_TRUE(migrationAccepted(r, funded, req, &why)) << why;
+
+    // B, the primary address and the SINGLE output are untouched, and B's own
+    // migration still sees all of B.
+    for (const auto& f : funded) {
+      if (f.input.single || f.input.depositIndex != a) EXPECT_FALSE(spends(r, f));
+    }
+    const PqDepositMigrationPlan planB =
+        planPqDepositMigration(spendInputs(withoutSpent(funded, r)), migrationRequest(scheme, b));
+    EXPECT_EQ(planB.legacyInputs, 2u);
+    EXPECT_EQ(planB.legacyAmount, 17000u);
+
+    const PqDepositMigrationResult primary = buildPqDepositMigration(
+        spendInputs(funded), w.me, migrationRequest(scheme, PQ_PRIMARY_DEPOSIT));
+    ASSERT_EQ(primary.selected.size(), 1u);
+    EXPECT_EQ(primary.selected[0].depositIndex, PQ_PRIMARY_DEPOSIT);
+    EXPECT_EQ(singleRoutes(w, primary.transaction.tx), std::vector<uint64_t>{0});
+  }
+}
+
+TEST(PqSingleWallet, DepositMigrationAt256And257OutputsLeavesNothingBehind) {
+  // Dado's boundary: the deposit's last output is worth less than a fee, so a
+  // batch that left it alone would strand it.
+  WalletFixture w;
+  for (const std::size_t n : {std::size_t(256), std::size_t(257)}) {
+    SCOPED_TRACE(n);
+    const uint32_t a = 5;
+    std::vector<Funded> funded;
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+      funded.push_back(depositLegacy(w, PqDepositScheme::AggregatedMultikey, a, 3000, 3000 + uint32_t(i)));
+    }
+    const Funded dust = depositLegacy(w, PqDepositScheme::AggregatedMultikey, a, kMigrationFee - 1, 2999);
+    funded.push_back(dust);
+    const Funded other = depositLegacy(w, PqDepositScheme::AggregatedMultikey, a + 1, 5000, 2998);
+    funded.push_back(other);
+    const PqDepositMigrationRequest req = migrationRequest(PqDepositScheme::AggregatedMultikey, a);
+
+    const PqDepositMigrationPlan plan = planPqDepositMigration(spendInputs(funded), req);
+    EXPECT_EQ(plan.legacyInputs, n);
+    EXPECT_EQ(plan.batches, n == 256 ? std::vector<std::size_t>{256} : std::vector<std::size_t>{1, 256});
+    EXPECT_EQ(plan.unmigratedInputs, 0u);
+    EXPECT_EQ(plan.unmigratedAmount, 0u);
+    EXPECT_TRUE(plan.unmigratedReason.empty());
+    EXPECT_EQ(plan.migratedAmount, plan.legacyAmount - plan.batches.size() * kMigrationFee);
+
+    // A failed relay leaves the outputs as they were, so the retry builds the
+    // same batch from the same outputs.
+    const PqDepositMigrationResult first = buildPqDepositMigration(spendInputs(funded), w.me, req);
+    const PqDepositMigrationResult retry = buildPqDepositMigration(spendInputs(funded), w.me, req);
+    ASSERT_EQ(first.selected.size(), retry.selected.size());
+    for (const auto& f : funded) EXPECT_EQ(spends(first, f), spends(retry, f));
+    EXPECT_EQ(first.remainingInputs, n - first.selected.size());
+    EXPECT_FALSE(spends(first, other));
+
+    migrateToTheEnd(w, funded, req, /*checkConsensus=*/true);
+  }
+}
+
+TEST(PqSingleWallet, DepositMigrationReportsExactlyWhatCannotPayAFee) {
+  WalletFixture w;
+  const uint32_t a = 2;
+  const PqDepositMigrationRequest req = migrationRequest(PqDepositScheme::SingleKeyIndex, a);
+
+  // Three outputs that together are worth less than one fee: reported, never spent.
+  std::vector<Funded> poor;
+  for (uint32_t i = 0; i < 3; ++i) poor.push_back(depositLegacy(w, req.scheme, a, 300, 400 + i));
+  const PqDepositMigrationPlan plan = planPqDepositMigration(spendInputs(poor), req);
+  EXPECT_TRUE(plan.batches.empty());
+  EXPECT_EQ(plan.unmigratedInputs, 3u);
+  EXPECT_EQ(plan.unmigratedAmount, 900u);
+  EXPECT_NE(plan.unmigratedReason.find("900"), std::string::npos);
+  try {
+    buildPqDepositMigration(spendInputs(poor), w.me, req);
+    FAIL() << "a deposit that cannot pay a fee must not be spent";
+  } catch (const PqSendError& e) {
+    EXPECT_EQ(e.code, PqSendErrorCode::InsufficientFunds);
+  }
+
+  // One rich output and 256 tiny ones: two transactions are needed and one of
+  // them cannot pay, so the plan puts 255 tiny outputs with the rich one and
+  // leaves exactly one tiny output behind, instead of 256.
+  std::vector<Funded> dusted = {depositLegacy(w, req.scheme, a, 3000, 500)};
+  for (uint32_t i = 0; i < 256; ++i) dusted.push_back(depositLegacy(w, req.scheme, a, 1, 600 + i));
+  const PqDepositMigrationPlan dustPlan = planPqDepositMigration(spendInputs(dusted), req);
+  EXPECT_EQ(dustPlan.batches, std::vector<std::size_t>{256});
+  EXPECT_EQ(dustPlan.unmigratedInputs, 1u);
+  EXPECT_EQ(dustPlan.unmigratedAmount, 1u);
+  EXPECT_EQ(dustPlan.migratedAmount, 3000u + 255u - kMigrationFee);
+  migrateToTheEnd(w, dusted, req, /*checkConsensus=*/true);
+}
+
+TEST(PqSingleWallet, DepositMigrationRepeatsOneFixedPlanForLargeDeposits) {
+  // A spread of amounts, below and above the fee: one deposit within the
+  // exhaustively searched size (4 transactions) and one past it (10).
+  WalletFixture w;
+  for (const std::size_t n : {std::size_t(1000), std::size_t(256 * 9 + 1)}) {
+    SCOPED_TRACE(n);
+    const uint32_t a = 7;
+    const PqDepositMigrationRequest req = migrationRequest(PqDepositScheme::AggregatedMultikey, a);
+    std::vector<Funded> funded;
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t amount = 1 + (uint64_t(i) * 7919u % 13u) * (kMigrationFee / 4) + (i % 97 == 0 ? 50000 : 0);
+      funded.push_back(depositLegacy(w, req.scheme, a, amount, 10000 + i));
+    }
+    const PqDepositMigrationPlan plan = planPqDepositMigration(spendInputs(funded), req);
+    EXPECT_EQ(plan.batches.size(), (n + kMaxRescueInputs - 1) / kMaxRescueInputs);
+    EXPECT_EQ(plan.unmigratedInputs, 0u);
+    migrateToTheEnd(w, funded, req, /*checkConsensus=*/false);
+  }
+}
+
+TEST(PqSingleWallet, DepositMigrationNeedsRecoveryAndSingle) {
+  WalletFixture w;
+  const std::vector<Funded> funded = {depositLegacy(w, PqDepositScheme::SingleKeyIndex, 1, 5000, 700)};
+  auto refused = [&](const PqDepositMigrationRequest& req) {
+    try {
+      buildPqDepositMigration(spendInputs(funded), w.me, req);
+      ADD_FAILURE() << "migration must be refused here";
+    } catch (const PqSendError& e) {
+      EXPECT_EQ(e.code, PqSendErrorCode::RecoveryMode);
+    }
+  };
+  PqDepositMigrationRequest req = migrationRequest(PqDepositScheme::SingleKeyIndex, 1);
+  req.signingHeight = kRecoveryOnly - 1;  // before RECOVERY_ONLY
+  refused(req);
+  req.signingHeight = kRecoveryOnly + 1;  // spending is paused
+  refused(req);
+  req = migrationRequest(PqDepositScheme::SingleKeyIndex, 1);
+  req.upgradeHeights = PqUpgradeHeights{};
+  req.upgradeHeights.recoveryOnly = kRecoveryOnly;  // no SINGLE to migrate to
+  refused(req);
 }
 
 TEST(PqSingleWallet, SingleFundsStaySpendableThroughThePauseWithoutProofs) {

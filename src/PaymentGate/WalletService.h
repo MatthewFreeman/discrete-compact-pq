@@ -124,6 +124,7 @@ public:
   // zero again.
   std::error_code enableLegacyDepositRescan(uint32_t maxT);
   std::error_code consolidateOutputs(const ConsolidateOutputs::Request& request, ConsolidateOutputs::Response& response);
+  std::error_code migrateDeposit(const MigrateDeposit::Request& request, MigrateDeposit::Response& response);
   std::error_code sendTransaction(const SendTransaction::Request& request, std::string& transactionHash,
                                   std::vector<std::string>& paymentProofs);
   std::error_code sendTransaction(const SendTransaction::Request& request, std::string& transactionHash) {

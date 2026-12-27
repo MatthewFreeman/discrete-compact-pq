@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <set>
 #include <unordered_set>
 
@@ -660,6 +661,277 @@ PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
   r.transaction = buildPqRecoveryTransaction(r.selected, {destination}, auth, {}, signing);
   if (toBinaryArray(r.transaction.tx).size() > P::MAX_PQ_TX_SIZE) {
     throw PqSendError(PqSendErrorCode::TooLarge, "rescue transaction exceeds MAX_PQ_TX_SIZE");
+  }
+  return r;
+}
+
+namespace {
+
+// One deposit's spendable legacy outputs, smallest first.
+std::vector<PqSpendInput> depositLegacyInputs(const std::vector<PqSpendInput>& available,
+                                              uint32_t deposit) {
+  std::vector<PqSpendInput> out;
+  for (const auto& in : available) {
+    if (!in.single && in.depositIndex == deposit) out.push_back(in);
+  }
+  std::sort(out.begin(), out.end(), smallestFirst);
+  return out;
+}
+
+uint64_t sumOf(const std::vector<PqSpendInput>& inputs) {
+  uint64_t total = 0;
+  for (const auto& in : inputs) {
+    if (total > std::numeric_limits<uint64_t>::max() - in.amount) {
+      throw std::runtime_error("deposit migration: amount overflow");
+    }
+    total += in.amount;
+  }
+  return total;
+}
+
+uint64_t depositMigrationFee(uint64_t explicitFee) {
+  // One deposit is one key group, so one xi-proof per transaction.
+  return std::max(explicitFee, P::pqAuthFeeFloor(P::MINIMUM_FEE, 0, 1, 0));
+}
+
+struct DepositMigrationBatches {
+  std::vector<std::vector<PqSpendInput>> batches;
+  std::vector<PqSpendInput> unmigrated;
+};
+
+// The plan of PqSender.h. The deposit's outputs are sorted smallest first, and a
+// batch is always the largest remaining output plus some of the smallest ones
+// (or, when no such batch can pay, the largest `cap` together), so what is left
+// after any batch is a contiguous slice [lo, hi) of that order. The plan of a
+// slice depends on nothing but the slice: after one batch is sent, the plan of
+// what is left is exactly the rest of this plan, so later calls never re-plan.
+class DepositBatchPlanner {
+public:
+  // At most this many transactions are searched exhaustively; a larger deposit
+  // (a dusted one, say) takes the greedy batch until it is this small.
+  static constexpr std::size_t kSearchedTransactions = 8;
+
+  DepositBatchPlanner(const std::vector<PqSpendInput>& sorted, uint64_t fee)
+      : m_in(sorted), m_fee(fee), m_prefix(sorted.size() + 1, 0) {
+    for (std::size_t i = 0; i < sorted.size(); ++i) {
+      if (m_prefix[i] > std::numeric_limits<uint64_t>::max() - sorted[i].amount) {
+        throw std::runtime_error("deposit migration: amount overflow");
+      }
+      m_prefix[i + 1] = m_prefix[i] + sorted[i].amount;
+    }
+  }
+
+  DepositMigrationBatches plan() {
+    DepositMigrationBatches out;
+    std::size_t lo = 0;
+    std::size_t hi = m_in.size();
+    while (lo < hi) {
+      const Step step = choose(lo, hi);
+      switch (step.kind) {
+        case Step::All:
+          out.batches.emplace_back(m_in.begin() + lo, m_in.begin() + hi);
+          lo = hi;
+          break;
+        case Step::Anchor: {
+          std::vector<PqSpendInput> batch(m_in.begin() + lo, m_in.begin() + lo + step.q);
+          batch.push_back(m_in[hi - 1]);
+          out.batches.push_back(std::move(batch));
+          lo += step.q;
+          hi -= 1;
+          break;
+        }
+        case Step::Top:
+          out.batches.emplace_back(m_in.begin() + hi - kMaxRescueInputs, m_in.begin() + hi);
+          hi -= kMaxRescueInputs;
+          break;
+        case Step::Strand:
+          out.unmigrated.assign(m_in.begin() + lo, m_in.begin() + hi);
+          lo = hi;
+          break;
+      }
+    }
+    return out;
+  }
+
+private:
+  struct Step {
+    enum Kind { All, Anchor, Top, Strand } kind = Strand;
+    std::size_t q = 0;  // Anchor: how many of the smallest go with the largest
+  };
+  struct Best {
+    uint64_t lost = 0;          // unmigrated value plus every fee
+    std::size_t batches = 0;
+    Step step;
+  };
+
+  uint64_t sum(std::size_t lo, std::size_t hi) const { return m_prefix[hi] - m_prefix[lo]; }
+  static std::size_t transactionsFor(std::size_t n) {
+    return (n + kMaxRescueInputs - 1) / kMaxRescueInputs;
+  }
+
+  // The batches every plan of n outputs needs keep the later ones full: the
+  // first takes r outputs, the largest and r - 1 smallest, or more smallest
+  // ones when those do not pay its fee.
+  static std::size_t firstQ(std::size_t n) {
+    return n - (transactionsFor(n) - 1) * kMaxRescueInputs - 1;
+  }
+
+  Step choose(std::size_t lo, std::size_t hi) {
+    const std::size_t n = hi - lo;
+    if (n <= kMaxRescueInputs || transactionsFor(n) <= kSearchedTransactions) {
+      return best(lo, hi).step;
+    }
+    return greedy(lo, hi);
+  }
+
+  Step greedy(std::size_t lo, std::size_t hi) const {
+    const uint64_t largest = m_in[hi - 1].amount;
+    for (std::size_t q = firstQ(hi - lo); q < kMaxRescueInputs; ++q) {
+      if (largest + sum(lo, lo + q) > m_fee) return Step{Step::Anchor, q};
+    }
+    if (sum(hi - kMaxRescueInputs, hi) > m_fee) return Step{Step::Top, 0};
+    return Step{Step::Strand, 0};
+  }
+
+  // The plan of [lo, hi) that delivers the most value (the least lost to fees
+  // and to outputs left behind), then the fewest transactions, then the fewest
+  // small outputs in the first batch. Every batch that pays its fee delivers
+  // something, so a slice is left behind only when nothing in it can pay.
+  const Best& best(std::size_t lo, std::size_t hi) {
+    const auto key = std::make_pair(lo, hi);
+    const auto memo = m_memo.find(key);
+    if (memo != m_memo.end()) return memo->second;
+    Best b;
+    const std::size_t n = hi - lo;
+    if (n == 0) {
+      b.step = Step{Step::All, 0};
+    } else if (n <= kMaxRescueInputs) {
+      if (sum(lo, hi) > m_fee) {
+        b = Best{m_fee, 1, Step{Step::All, 0}};
+      } else {
+        b = Best{sum(lo, hi), 0, Step{Step::Strand, 0}};
+      }
+    } else {
+      bool paid = false;
+      const uint64_t largest = m_in[hi - 1].amount;
+      for (std::size_t q = firstQ(n); q < kMaxRescueInputs; ++q) {
+        if (largest + sum(lo, lo + q) <= m_fee) continue;
+        const Best& rest = best(lo + q, hi - 1);
+        const Best candidate{m_fee + rest.lost, rest.batches + 1, Step{Step::Anchor, q}};
+        if (!paid || candidate.lost < b.lost ||
+            (candidate.lost == b.lost && candidate.batches < b.batches)) {
+          b = candidate;
+          paid = true;
+        }
+      }
+      if (!paid && sum(hi - kMaxRescueInputs, hi) > m_fee) {
+        const Best& rest = best(lo, hi - kMaxRescueInputs);
+        b = Best{m_fee + rest.lost, rest.batches + 1, Step{Step::Top, 0}};
+        paid = true;
+      }
+      if (!paid) b = Best{sum(lo, hi), 0, Step{Step::Strand, 0}};
+    }
+    return m_memo.emplace(key, b).first->second;
+  }
+
+  const std::vector<PqSpendInput>& m_in;
+  uint64_t m_fee;
+  std::vector<uint64_t> m_prefix;
+  std::map<std::pair<std::size_t, std::size_t>, Best> m_memo;
+};
+
+DepositMigrationBatches planDepositBatches(const std::vector<PqSpendInput>& sorted, uint64_t fee) {
+  return DepositBatchPlanner(sorted, fee).plan();
+}
+
+PqDepositMigrationPlan describeDepositPlan(const std::vector<PqSpendInput>& legacy,
+                                           const DepositMigrationBatches& batches, uint64_t fee) {
+  PqDepositMigrationPlan plan;
+  plan.legacyInputs = legacy.size();
+  plan.legacyAmount = sumOf(legacy);
+  plan.fee = fee;
+  for (const auto& batch : batches.batches) {
+    plan.batches.push_back(batch.size());
+    plan.migratedAmount += sumOf(batch) - fee;
+  }
+  plan.unmigratedInputs = batches.unmigrated.size();
+  plan.unmigratedAmount = sumOf(batches.unmigrated);
+  if (plan.unmigratedInputs != 0) {
+    plan.unmigratedReason = std::to_string(plan.unmigratedInputs) +
+        " output(s) worth " + std::to_string(plan.unmigratedAmount) +
+        " together cannot pay the fee of one migration transaction (" + std::to_string(fee) + ")";
+  }
+  return plan;
+}
+
+}  // namespace
+
+PqSendOutput pqDepositSingleRoute(const PqWalletKeys& keys, PqDepositScheme scheme, uint32_t deposit) {
+  if (deposit == PQ_UNATTRIBUTED_DEPOSIT) {
+    throw std::invalid_argument("an unattributed output has no deposit route");
+  }
+  PqSendOutput out = ownSingleDestination(keys);
+  out.subaddrIndexT = deposit == PQ_PRIMARY_DEPOSIT ? 0
+      : scheme == PqDepositScheme::SingleKeyIndex ? static_cast<uint64_t>(deposit)
+                                                  : static_cast<uint64_t>(deposit) + 1;
+  return out;
+}
+
+PqDepositMigrationPlan planPqDepositMigration(const std::vector<PqSpendInput>& available,
+                                              const PqDepositMigrationRequest& req) {
+  const std::vector<PqSpendInput> legacy = depositLegacyInputs(available, req.deposit);
+  const uint64_t fee = depositMigrationFee(req.explicitFee);
+  return describeDepositPlan(legacy, planDepositBatches(legacy, fee), fee);
+}
+
+PqDepositMigrationResult buildPqDepositMigration(const std::vector<PqSpendInput>& available,
+                                                 const PqWalletKeys& keys,
+                                                 const PqDepositMigrationRequest& req) {
+  const uint32_t recoveryOnly = req.upgradeHeights.recoveryOnly;
+  const bool recovery = recoveryOnly != 0xFFFFFFFFu && req.signingHeight >= recoveryOnly;
+  if (!recovery) {
+    throw PqSendError(PqSendErrorCode::RecoveryMode,
+                      "deposit migration is only available in recovery mode");
+  }
+  if (static_cast<uint64_t>(req.signingHeight) <
+      static_cast<uint64_t>(recoveryOnly) + P::PQ_RECOVERY_ACTIVATION_DEPTH) {
+    throw PqSendError(PqSendErrorCode::RecoveryMode,
+                      "spending is paused: migration resumes at height " +
+                          std::to_string(static_cast<uint64_t>(recoveryOnly) + P::PQ_RECOVERY_ACTIVATION_DEPTH));
+  }
+  PqSigningContext signing =
+      pqSigningContextForHeight(req.signingHeight, req.upgradeHeights, req.genesisId);
+  if (!(signing.single && signing.groupedAuth && signing.useV2)) {
+    throw PqSendError(PqSendErrorCode::RecoveryMode,
+                      "deposit migration needs SINGLE (v2) outputs, which are not active yet");
+  }
+  signing.txType = TX_PQ_RECOVERY;
+
+  const std::vector<PqSpendInput> legacy = depositLegacyInputs(available, req.deposit);
+  if (legacy.empty()) {
+    throw PqSendError(PqSendErrorCode::InsufficientFunds, "the deposit has no legacy outputs to migrate");
+  }
+  const uint64_t fee = depositMigrationFee(req.explicitFee);
+  DepositMigrationBatches batches = planDepositBatches(legacy, fee);
+  PqDepositMigrationResult r;
+  r.plan = describeDepositPlan(legacy, batches, fee);
+  if (batches.batches.empty()) {
+    throw PqSendError(PqSendErrorCode::InsufficientFunds, r.plan.unmigratedReason);
+  }
+
+  r.selected = std::move(batches.batches.front());
+  r.fee = fee;
+  r.amount = sumOf(r.selected) - fee;
+  r.remainingInputs = legacy.size() - r.selected.size();
+  r.remainingAmount = r.plan.legacyAmount - sumOf(r.selected);
+
+  PqSendOutput destination = pqDepositSingleRoute(keys, req.scheme, req.deposit);
+  destination.amount = r.amount;
+  std::vector<PqRecoveryAuth> auth = recoveryAuthFor(r.selected, keys, req.scheme);
+  r.transaction = buildPqRecoveryTransaction(r.selected, {destination}, auth, {}, signing);
+  if (toBinaryArray(r.transaction.tx).size() > P::MAX_PQ_TX_SIZE) {
+    r.transaction.clearWitnesses();
+    throw PqSendError(PqSendErrorCode::TooLarge, "migration transaction exceeds MAX_PQ_TX_SIZE");
   }
   return r;
 }

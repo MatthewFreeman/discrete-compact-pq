@@ -451,6 +451,164 @@ TEST(PqWalletIntegration, RecoveryAggregatedChangeKeepsSourceAccounting) {
   }
 }
 
+namespace {
+// Dado's migration fixture: deposits A and B of one service wallet, both on
+// legacy outputs when RECOVERY_ONLY activates. walletd's migrateDeposit moves A
+// to A's own SINGLE route and leaves B as it is, a failed relay changes nothing,
+// and the result survives a reopen and a rescan.
+void depositMigrationRpcScenario(PqDepositScheme scheme) {
+  SCOPED_TRACE(static_cast<int>(scheme));
+  System::Dispatcher dispatcher;
+  Logging::ConsoleLogger logger(Logging::WARNING);
+  const uint32_t recoveryHeight = 10;
+  Currency currency = CurrencyBuilder(logger).testnet(true)
+      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+      .upgradeHeightV5(1000000).upgradeHeightV6(1000000)
+      .pqRescueForkHeight(1).pqRecoveryOnlyHeight(recoveryHeight).currency();
+  TestBlockchainGenerator generator(currency);
+  INodeTrivialRefreshStub node(generator);
+  WalletGreen wallet(dispatcher, currency, node, logger);
+  const std::string path = "pq_deposit_migration_" + std::to_string(static_cast<int>(scheme)) + ".wallet";
+  boost::filesystem::remove(path);
+  wallet.initialize(path, "pass");
+  wallet.createAddress();
+  wallet.setPqDepositScheme(scheme);
+  const auto mine = pqKeysFromWalletSeed(wallet.getAddressSpendKey(0).secretKey);
+  CryptoPQ::SeedMaster otherSeed{};
+  for (size_t i = 0; i < otherSeed.size(); ++i) otherSeed[i] = static_cast<uint8_t>(5 + 3 * i);
+  const auto them = derivePqWalletKeys(otherSeed);
+
+  // The in-memory resolver needs registration metadata, not registration PoW.
+  std::vector<uint8_t> registration;
+  ASSERT_TRUE(addPqAccountRegistrationToExtra(registration, mine.viewPub, mine.spendPub));
+  const auto reg = makePqPayTo(them, them, 1000000, 800000, 0xA1, 0, 0, registration);
+  generator.setTxFee(getObjectHash(reg), 200000);
+  generator.addTxToBlockchain(reg);
+  const uint32_t a = wallet.reservePqDepositIndex();
+  const uint32_t b = wallet.reservePqDepositIndex();
+  const auto addressA = wallet.getAddress(1);
+  const auto addressB = wallet.getAddress(2);
+  const auto primaryAddress = wallet.getAddress(0);
+
+  // A: three legacy outputs; B: one.
+  std::vector<PqSendOutput> fundingOutputs;
+  for (const auto& [bucket, amount] : std::vector<std::pair<uint32_t, uint64_t>>{
+           {a, 300000}, {a, 250000}, {a, 250000}, {b, 900000}}) {
+    PqSendOutput out{mine.viewPub, mine.spendPub, amount};
+    if (scheme == PqDepositScheme::SingleKeyIndex) {
+      out.subaddrIndexT = bucket;
+    } else {
+      out.recipientSpendPub = CryptoPQ::deriveDepositSpendKeys(mine.seedMaster, bucket).first;
+    }
+    fundingOutputs.push_back(out);
+  }
+  CryptoPQ::Hash256 genesis{};
+  std::memcpy(genesis.data(), currency.genesisBlockHash().data, genesis.size());
+  auto signing = pqSigningContextForHeight(node.getLocalBlockCount(), currency.pqUpgradeHeights(), genesis);
+  signing.txType = TX_PQ_V2;
+  PqSpendInput input;
+  std::fill(std::begin(input.prevTxid.data), std::end(input.prevTxid.data), 0xA2);
+  input.amount = 3000000;
+  input.rho.fill(0xA3);
+  const auto funding = buildPqTransaction({input}, fundingOutputs, them.spendPub, them.spendSk, 0, {}, signing);
+  const auto fundingId = getObjectHash(funding);
+  generator.setTxFee(fundingId, 1300000);
+  generator.addTxToBlockchain(funding);
+  generator.generateEmptyBlocks(recoveryHeight + parameters::PQ_RECOVERY_ACTIVATION_DEPTH - node.getLocalBlockCount());
+  node.updateObservers();
+  const auto tip = node.getLastLocalBlockHeight();
+  pumpUntil(dispatcher, wallet, [&] { return wallet.pqSyncedHeight() >= tip; });
+  ASSERT_EQ(wallet.getActualBalance(addressA), 800000u);
+  ASSERT_EQ(wallet.getActualBalance(addressB), 900000u);
+
+  PaymentService::WalletConfiguration configuration{path, "pass"};
+  PaymentService::WalletService service(currency, dispatcher, node, wallet, configuration, logger);
+  PaymentService::MigrateDeposit::Request request;
+  request.address = addressA;
+  PaymentService::MigrateDeposit::Response response;
+
+  // A failed relay reserves nothing.
+  node.setNextTransactionError();
+  EXPECT_TRUE(service.migrateDeposit(request, response));
+  EXPECT_EQ(node.relayCount(), 1u);
+  EXPECT_EQ(wallet.getActualBalance(addressA), 800000u);
+  EXPECT_EQ(wallet.getActualBalance(addressB), 900000u);
+  EXPECT_EQ(wallet.getPendingBalance(), 0u);
+
+  node.setNextTransactionToPool();
+  const auto error = service.migrateDeposit(request, response);
+  ASSERT_FALSE(error) << error.message();
+  EXPECT_EQ(node.relayCount(), 2u);
+  const uint64_t fee = parameters::pqRecoveryFeeFloor(parameters::MINIMUM_FEE, 0, 1);
+  EXPECT_EQ(response.inputs, 3u);
+  EXPECT_EQ(response.fee, fee);
+  EXPECT_EQ(response.amount, 800000u - fee);
+  EXPECT_EQ(response.transactions, 1u);
+  EXPECT_EQ(response.remainingInputs, 0u);
+  EXPECT_EQ(response.remainingAmount, 0u);
+  EXPECT_EQ(response.unmigratedInputs, 0u);
+  EXPECT_TRUE(response.unmigratedReason.empty());
+  Crypto::Hash sentId;
+  ASSERT_TRUE(Common::podFromHex(response.transactionHash, sentId));
+  Transaction sent;
+  ASSERT_TRUE(generator.getTransactionByHash(sentId, sent, true));
+  EXPECT_EQ(sent.txType, TX_PQ_RECOVERY);
+  EXPECT_EQ(sent.pqXiProofs.size(), 1u);
+  ASSERT_EQ(sent.inputs.size(), 3u);
+  for (const auto& in : sent.inputs) {
+    const auto& pq = boost::get<PqInput>(in);
+    EXPECT_EQ(pq.prevTxid, fundingId);
+    EXPECT_LT(pq.prevOutIndex, 3u);  // A's outputs only, never B's (index 3)
+  }
+  ASSERT_EQ(sent.outputs.size(), 1u);
+  EXPECT_EQ(wallet.getActualBalance(addressA), 0u);
+  EXPECT_EQ(wallet.getPendingBalance(addressA), response.amount);
+  EXPECT_EQ(wallet.getActualBalance(addressB), 900000u);
+  EXPECT_EQ(wallet.getActualBalance(primaryAddress), 0u);
+
+  // Nothing of A is left to migrate, and B was never touched.
+  const auto relays = node.relayCount();
+  EXPECT_TRUE(service.migrateDeposit(request, response));
+  EXPECT_EQ(node.relayCount(), relays);
+  EXPECT_EQ(wallet.pqDepositMigrationPlan(addressB).legacyInputs, 1u);
+  wallet.save();
+  wallet.shutdown();
+
+  WalletGreen reopened(dispatcher, currency, node, logger);
+  reopened.load(path, "pass");
+  const uint64_t migrated = 800000u - fee;
+  EXPECT_EQ(reopened.getPendingBalance(addressA), migrated);
+  EXPECT_EQ(reopened.getActualBalance(addressB), 900000u);
+  generator.setTxFee(sentId, fee);
+  generator.putTxPoolToBlockchain();
+  node.updateObservers();
+  pumpUntil(dispatcher, reopened, [&] { return reopened.getActualBalance(addressA) == migrated; });
+  ASSERT_EQ(reopened.getActualBalance(addressA), migrated);
+  EXPECT_EQ(reopened.getActualBalance(addressB), 900000u);
+  EXPECT_EQ(reopened.getActualBalance(primaryAddress), 0u);
+  reopened.rescan(0);
+  pumpUntil(dispatcher, reopened, [&] { return reopened.getActualBalance(addressA) == migrated; });
+  EXPECT_EQ(reopened.getActualBalance(addressA), migrated);
+  EXPECT_EQ(reopened.getActualBalance(addressB), 900000u);
+  EXPECT_EQ(reopened.pqDepositMigrationPlan(addressA).legacyInputs, 0u);
+
+  // B migrates the same way, to B's own route.
+  node.setNextTransactionToPool();
+  const auto resultB = reopened.migratePqDeposit(addressB);
+  ASSERT_EQ(resultB.selected.size(), 1u);
+  EXPECT_EQ(resultB.selected[0].depositIndex, b);
+  EXPECT_EQ(reopened.getPendingBalance(addressB), 900000u - fee);
+  EXPECT_EQ(reopened.getActualBalance(addressA), migrated);
+  reopened.shutdown();
+  boost::filesystem::remove(path);
+}
+}  // namespace
+
+TEST(PqWalletIntegration, RecoveryDepositMigrationKeepsEachDepositOnItsOwnRoute) {
+  depositMigrationRpcScenario(PqDepositScheme::SingleKeyIndex);
+  depositMigrationRpcScenario(PqDepositScheme::AggregatedMultikey);
+}
+
 TEST(PqWalletIntegration, DISABLED_BatchBalanceRpcBenchmark) {
   constexpr size_t addressCount = 128;
   constexpr size_t outputsPerAddress = 8;
