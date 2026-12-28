@@ -693,8 +693,8 @@ struct ConsolidateOutputs {
 // Recovery mode: move one deposit's legacy outputs to that deposit's own v2
 // (SINGLE) address, one batch per call, without touching any other deposit.
 // `address` (empty = primary) names the deposit. Repeat until `remainingInputs`
-// is 0 or equals `unmigratedInputs`; outputs that together cannot pay a fee are
-// reported there with their amount and never spent.
+// is 0 or equals `unmigratedInputs`; outputs that no transaction would move for
+// more than its fee are reported there with their amount and never spent.
 struct MigrateDeposit {
   struct Request {
     std::string address;
@@ -709,7 +709,7 @@ struct MigrateDeposit {
     uint64_t transactions = 0;      // the whole plan, this transaction included
     uint64_t remainingInputs = 0;   // legacy outputs of this deposit left after it
     uint64_t remainingAmount = 0;
-    uint64_t unmigratedInputs = 0;  // left as they are: they cannot pay a fee
+    uint64_t unmigratedInputs = 0;  // left as they are: not worth a fee
     uint64_t unmigratedAmount = 0;
     std::string unmigratedReason;
     void serialize(CryptoNote::ISerializer& serializer);

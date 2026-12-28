@@ -82,10 +82,12 @@ wallets take the lower of their own schedule and the node's.
   only that deposit's legacy outputs, one xi-proof per transaction, all of it to that
   deposit's own SINGLE route, so no other deposit's inputs or balance change and no two
   deposit keys are linked. The batches are a pure function of the deposit's spendable
-  outputs (at most 256 inputs each, `ceil(N/256)` transactions, each the largest output
-  plus some of the smallest, chosen to deliver the most value), so every call and every
-  retry after a failed relay builds the next batch of one plan. Outputs that together
-  cannot pay a fee are reported (`unmigratedInputs`, `unmigratedAmount`,
+  outputs: sorted, cut into blocks of 256 from the largest down, and every block worth
+  more than its flat fee is one transaction. No plan of the deposit's outputs delivers
+  more, and of those that deliver as much none has fewer transactions (proof in
+  `PqSender.cpp`). Every call and every retry after a failed relay builds the next batch
+  of that one plan. Outputs below the last block, of which no transaction would be worth
+  more than its fee, are reported (`unmigratedInputs`, `unmigratedAmount`,
   `unmigratedReason`) and never spent.
 - Payment proofs to an address v2 bind its `policyHash`: greenwallet and simplewallet
   record them when they pay one (labelled with the address v2 when no label is given),
@@ -118,7 +120,7 @@ These need a decision before activation; each is a single constant or a short fu
 |---|---|
 | `PqSlhDsaTests` | SLH-DSA-SHAKE-192s keygen, sign and verify against ACVP vectors; sizes. |
 | `PqPolicyTests` | policy bytes, `policyHash`, recovery-key derivation, policy commitment and nullifier v2 against pinned vectors. |
-| `PqSingleTests` (34) | one activation height; RECOVERY_ONLY refusing legacy but not SINGLE spends; wire round trip with key references; acceptance with nullifier v2; mixed legacy and SINGLE inputs on transcript v3; tampered signature; before the fork; wrong key; legacy key against a policy commitment and the reverse; TX_PQ refused; signature count; the per-transaction cap; recovery spend with xi-proofs for legacy inputs only; policy outputs found by their owner only; address v2 round trip and network binding; rescue paying the wallet's own SINGLE; recovery-mode sends; SINGLE spends during the pause without proofs; change before recovery; legacy and foreign recovery change overrides refused; SINGLE change kept on its deposit through reload, retry and rollback; policy routes that never truncate into another bucket; rescue to the wallet's own legacy address and refusal of a foreign one; outputs left past the 256-input cap; one deposit migrated to its own route under both schemes while the others stay as they are; 256 and 257 outputs with one worth less than a fee, retried, migrated with nothing left; exactly what cannot pay a fee reported and kept; one fixed plan repeated over 4 and 10 transactions; migration refused before recovery, during the pause and without SINGLE; the ledger from receipt to spend across a save and load, and a reloaded SINGLE output not held to coinbase maturity. |
+| `PqSingleTests` (35) | one activation height; RECOVERY_ONLY refusing legacy but not SINGLE spends; wire round trip with key references; acceptance with nullifier v2; mixed legacy and SINGLE inputs on transcript v3; tampered signature; before the fork; wrong key; legacy key against a policy commitment and the reverse; TX_PQ refused; signature count; the per-transaction cap; recovery spend with xi-proofs for legacy inputs only; policy outputs found by their owner only; address v2 round trip and network binding; rescue paying the wallet's own SINGLE; recovery-mode sends; SINGLE spends during the pause without proofs; change before recovery; legacy and foreign recovery change overrides refused; SINGLE change kept on its deposit through reload, retry and rollback; policy routes that never truncate into another bucket; rescue to the wallet's own legacy address and refusal of a foreign one; outputs left past the 256-input cap; one deposit migrated to its own route under both schemes while the others stay as they are; 256 and 257 outputs with the smallest just under or over a fee, retried, migrated with only what is not worth a fee left; exactly what cannot pay a fee reported and kept; 2,305 dust outputs in nine full batches; one fixed plan repeated over 4 and 9 transactions; migration refused before recovery, during the pause and without SINGLE; the ledger from receipt to spend across a save and load, and a reloaded SINGLE output not held to coinbase maturity. |
 | `UnitTests` (`PqWalletIntegration.Recovery*`) | walletd and greenwallet in recovery mode, both deposit schemes, explicit and automatic change, legacy and SINGLE funding: change on SINGLE on the deposit it came from, on prepare and relay, through a failed relay, reopen, confirmation and rescan; a direct greenwallet send labels its address v2 payee, and a reopened wallet spends the change as SINGLE at once. |
 
 Build and run:

@@ -935,32 +935,41 @@ TEST(PqSingleWallet, DepositMigrationMovesOneDepositToItsOwnSingleRoute) {
   }
 }
 
-TEST(PqSingleWallet, DepositMigrationAt256And257OutputsLeavesNothingBehind) {
-  // Dado's boundary: the deposit's last output is worth less than a fee, so a
-  // batch that left it alone would strand it.
+TEST(PqSingleWallet, DepositMigrationAt256And257OutputsMovesWhatIsWorthAFee) {
+  // Dado's boundary: the deposit's smallest output is worth just under or just
+  // over a fee. In 256 outputs it rides in the one full batch. In 257, the other
+  // 256 fill a batch, so it needs a transaction of its own: worth just under
+  // the fee it stays, since moving it would cost more than it brings; worth
+  // just over, it goes.
   WalletFixture w;
-  for (const std::size_t n : {std::size_t(256), std::size_t(257)}) {
+  struct Case { std::size_t n; uint64_t smallest; std::vector<std::size_t> batches; std::size_t left; };
+  const std::vector<Case> cases = {{256, kMigrationFee - 1, {256}, 0},
+                                   {257, kMigrationFee - 1, {256}, 1},
+                                   {257, kMigrationFee + 1, {1, 256}, 0}};
+  uint32_t id = 3000;
+  for (const Case& c : cases) {
+    const std::size_t n = c.n;
     SCOPED_TRACE(n);
+    SCOPED_TRACE(c.smallest);
     const uint32_t a = 5;
     std::vector<Funded> funded;
     for (std::size_t i = 0; i + 1 < n; ++i) {
-      funded.push_back(depositLegacy(w, PqDepositScheme::AggregatedMultikey, a, 3000, 3000 + uint32_t(i)));
+      funded.push_back(depositLegacy(w, PqDepositScheme::AggregatedMultikey, a, 3000, id++));
     }
-    const Funded dust = depositLegacy(w, PqDepositScheme::AggregatedMultikey, a, kMigrationFee - 1, 2999);
+    const Funded dust = depositLegacy(w, PqDepositScheme::AggregatedMultikey, a, c.smallest, id++);
     funded.push_back(dust);
-    const Funded other = depositLegacy(w, PqDepositScheme::AggregatedMultikey, a + 1, 5000, 2998);
+    const Funded other = depositLegacy(w, PqDepositScheme::AggregatedMultikey, a + 1, 5000, id++);
     funded.push_back(other);
     const PqDepositMigrationRequest req = migrationRequest(PqDepositScheme::AggregatedMultikey, a);
 
     const PqDepositMigrationPlan plan = planPqDepositMigration(spendInputs(funded), req);
     EXPECT_EQ(plan.legacyInputs, n);
-    const std::vector<std::size_t> expected = n == 256 ? std::vector<std::size_t>{256}
-                                                       : std::vector<std::size_t>{1, 256};
-    EXPECT_EQ(plan.batches, expected);
-    EXPECT_EQ(plan.unmigratedInputs, 0u);
-    EXPECT_EQ(plan.unmigratedAmount, 0u);
-    EXPECT_TRUE(plan.unmigratedReason.empty());
-    EXPECT_EQ(plan.migratedAmount, plan.legacyAmount - plan.batches.size() * kMigrationFee);
+    EXPECT_EQ(plan.batches, c.batches);
+    EXPECT_EQ(plan.unmigratedInputs, c.left);
+    EXPECT_EQ(plan.unmigratedAmount, c.left == 0 ? 0u : c.smallest);
+    EXPECT_EQ(plan.unmigratedReason.empty(), c.left == 0);
+    EXPECT_EQ(plan.migratedAmount,
+              plan.legacyAmount - plan.unmigratedAmount - plan.batches.size() * kMigrationFee);
 
     // A failed relay leaves the outputs as they were, so the retry builds the
     // same batch from the same outputs.
@@ -995,9 +1004,9 @@ TEST(PqSingleWallet, DepositMigrationReportsExactlyWhatCannotPayAFee) {
     EXPECT_EQ(e.code, PqSendErrorCode::InsufficientFunds);
   }
 
-  // One rich output and 256 tiny ones: two transactions are needed and one of
-  // them cannot pay, so the plan puts 255 tiny outputs with the rich one and
-  // leaves exactly one tiny output behind, instead of 256.
+  // One rich output and 256 tiny ones: the block of the 256 largest is the rich
+  // output and 255 tiny ones, and the one tiny output below it is not worth a
+  // transaction, so exactly it stays, not 256.
   std::vector<Funded> dusted = {depositLegacy(w, req.scheme, a, 3000, 500)};
   for (uint32_t i = 0; i < 256; ++i) dusted.push_back(depositLegacy(w, req.scheme, a, 1, 600 + i));
   const PqDepositMigrationPlan dustPlan = planPqDepositMigration(spendInputs(dusted), req);
@@ -1009,7 +1018,7 @@ TEST(PqSingleWallet, DepositMigrationReportsExactlyWhatCannotPayAFee) {
 }
 
 TEST(PqSingleWallet, DepositMigrationRepeatsOneFixedPlanForLargeDeposits) {
-  // A spread of amounts, below and above the fee, in deposits of 4 and of 10
+  // A spread of amounts, below and above the fee, in deposits of 4 and of 9
   // transactions.
   WalletFixture w;
   for (const std::size_t n : {std::size_t(1000), std::size_t(256 * 9 + 1)}) {
@@ -1022,8 +1031,12 @@ TEST(PqSingleWallet, DepositMigrationRepeatsOneFixedPlanForLargeDeposits) {
       funded.push_back(depositLegacy(w, req.scheme, a, amount, 10000 + i));
     }
     const PqDepositMigrationPlan plan = planPqDepositMigration(spendInputs(funded), req);
-    EXPECT_EQ(plan.batches.size(), (n + kMaxRescueInputs - 1) / kMaxRescueInputs);
-    EXPECT_EQ(plan.unmigratedInputs, 0u);
+    // 2,305 outputs leave one over nine full batches, and the smallest output
+    // (1) is not worth a transaction of its own.
+    const std::size_t left = n % kMaxRescueInputs == 1 ? 1 : 0;
+    EXPECT_EQ(plan.batches.size(), (n - left + kMaxRescueInputs - 1) / kMaxRescueInputs);
+    EXPECT_EQ(plan.unmigratedInputs, left);
+    EXPECT_EQ(plan.unmigratedAmount, left);
     migrateToTheEnd(w, funded, req, /*checkConsensus=*/false);
   }
 }

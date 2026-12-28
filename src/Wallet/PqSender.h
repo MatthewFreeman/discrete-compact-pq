@@ -217,17 +217,15 @@ PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
 // The batching is a pure function of the deposit's spendable legacy outputs, so
 // every call (and every retry after a failed relay) builds the next batch of the
 // same plan, and the plan says up front what it will leave behind:
-//   * a transaction takes at most kMaxRescueInputs outputs, so N outputs need
-//     k = ceil(N / kMaxRescueInputs) transactions, and no plan uses more;
-//   * each batch is the largest remaining output plus some of the smallest, so
-//     the value that pays the fees is spread over the batches, and the later
-//     batches are full;
-//   * among such plans it picks the one that delivers the most value to the
-//     deposit, then the one with the fewest transactions; the search is
-//     exhaustive for any size and visits at most kMaxRescueInputs slices of
-//     the deposit per transaction;
-//   * outputs that together cannot pay a fee are reported as unmigrated, with
-//     their exact amount and the reason, and are never spent.
+//   * a transaction takes at most kMaxRescueInputs outputs and pays one flat
+//     fee, so the outputs are cut into blocks of kMaxRescueInputs from the
+//     largest down, and every block worth more than the fee is a transaction;
+//   * no plan of the deposit's outputs delivers more to the deposit, and of the
+//     plans that deliver as much none has fewer transactions (PqSender.cpp has
+//     the proof);
+//   * outputs below the last block are reported as unmigrated, with their exact
+//     amount and the reason, and are never spent: any transaction of them is
+//     worth no more than its fee.
 struct PqDepositMigrationRequest {
   uint64_t explicitFee = 0;          // 0 = the one-proof recovery fee floor
   CryptoPQ::Hash256 genesisId{};
@@ -243,7 +241,7 @@ struct PqDepositMigrationPlan {
   uint64_t fee = 0;                  // per transaction
   std::vector<std::size_t> batches;  // inputs per transaction, in the order calls build them
   uint64_t migratedAmount = 0;       // reaches the deposit's SINGLE route, after every fee
-  std::size_t unmigratedInputs = 0;  // left as they are: they cannot pay a fee
+  std::size_t unmigratedInputs = 0;  // left as they are: moving them costs more than they bring
   uint64_t unmigratedAmount = 0;
   std::string unmigratedReason;      // empty when nothing is left behind
 };

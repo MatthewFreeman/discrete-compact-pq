@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <set>
 #include <unordered_set>
 
@@ -699,191 +698,42 @@ struct DepositMigrationBatches {
   std::vector<PqSpendInput> unmigrated;
 };
 
-// The plan of PqSender.h. The deposit's outputs are sorted smallest first, and a
-// batch is always the largest remaining output plus some of the smallest ones
-// (or, when no such batch can pay, the largest `cap` together), so what is left
-// after any batch is a contiguous slice [lo, hi) of that order. The plan of a
-// slice depends on nothing but the slice: after one batch is sent, the plan of
-// what is left is exactly the rest of this plan, so later calls never re-plan.
-//
-// The search is exhaustive for a deposit of any size. A deposit of N outputs
-// needs T = ceil(N / cap) transactions. After d anchor batches (the largest
-// output plus some of the smallest) the slice is [lo, N - d) with lo <= 255 d,
-// and since every batch keeps the later ones full, it holds at most
-// cap * (T - d) outputs, so lo >= N + 255 d - cap * T. That leaves at most cap
-// slices at each depth: at most cap slices per transaction, each trying at most
-// cap batch sizes. Once no anchor batch pays, none pays later (the largest
-// output only gets smaller), so the rest of that plan is fixed and is found
-// directly.
-class DepositBatchPlanner {
-public:
-  DepositBatchPlanner(const std::vector<PqSpendInput>& sorted, uint64_t fee)
-      : m_in(sorted), m_fee(fee), m_prefix(sorted.size() + 1, 0) {
-    for (std::size_t i = 0; i < sorted.size(); ++i) {
-      if (m_prefix[i] > std::numeric_limits<uint64_t>::max() - sorted[i].amount) {
+// The plan of PqSender.h. The deposit's outputs, sorted smallest first, are cut
+// into blocks of cap from the largest down; each block worth more than the fee
+// is one transaction, and whatever is below the last such block stays. No plan
+// delivers more:
+//   * a plan of B transactions moves at most the min(N, cap B) largest outputs
+//     (giving a batch a larger output in place of a smaller one never stops it
+//     paying), so it delivers at most S(B) - B fee, S(B) being their sum;
+//   * S(B) - S(B - 1) is the sum of block B, and block sums never grow from one
+//     block to the next, so S(B) - B fee is largest at B* = the number of
+//     blocks worth more than the fee;
+//   * the B* blocks are themselves a plan, and each pays its fee, so they
+//     deliver exactly that most.
+// A block worth exactly the fee is not sent, so of the plans that deliver the
+// most this one has the fewest transactions. Any transaction of up to cap of
+// the outputs left behind is worth no more than its fee. The smallest block goes
+// first; whichever batch is sent, the plan of what is left is the rest of this
+// one, so every call and every retry builds the next batch of the same plan.
+DepositMigrationBatches planDepositBatches(const std::vector<PqSpendInput>& sorted, uint64_t fee) {
+  DepositMigrationBatches out;
+  std::size_t hi = sorted.size();
+  while (hi > 0) {
+    const std::size_t lo = hi > kMaxRescueInputs ? hi - kMaxRescueInputs : 0;
+    uint64_t block = 0;
+    for (std::size_t i = lo; i < hi; ++i) {
+      if (block > std::numeric_limits<uint64_t>::max() - sorted[i].amount) {
         throw std::runtime_error("deposit migration: amount overflow");
       }
-      m_prefix[i + 1] = m_prefix[i] + sorted[i].amount;
+      block += sorted[i].amount;
     }
-    search();
+    if (block <= fee) break;
+    out.batches.emplace_back(sorted.begin() + lo, sorted.begin() + hi);
+    hi = lo;
   }
-
-  DepositMigrationBatches plan() const {
-    DepositMigrationBatches out;
-    std::size_t lo = 0;
-    std::size_t hi = m_in.size();
-    std::size_t depth = 0;
-    bool fixed = false;  // past the first batch of the largest `cap`
-    while (lo < hi) {
-      const Step step = fixed ? fixedStep(lo, hi) : m_steps[depth][lo - firstLo(depth)];
-      switch (step.kind) {
-        case Step::All:
-          out.batches.emplace_back(m_in.begin() + lo, m_in.begin() + hi);
-          lo = hi;
-          break;
-        case Step::Anchor: {
-          std::vector<PqSpendInput> batch(m_in.begin() + lo, m_in.begin() + lo + step.q);
-          batch.push_back(m_in[hi - 1]);
-          out.batches.push_back(std::move(batch));
-          lo += step.q;
-          hi -= 1;
-          ++depth;
-          break;
-        }
-        case Step::Top:
-          out.batches.emplace_back(m_in.begin() + hi - kMaxRescueInputs, m_in.begin() + hi);
-          hi -= kMaxRescueInputs;
-          fixed = true;
-          break;
-        case Step::Strand:
-          out.unmigrated.assign(m_in.begin() + lo, m_in.begin() + hi);
-          lo = hi;
-          break;
-      }
-    }
-    return out;
-  }
-
-private:
-  struct Step {
-    enum Kind : uint8_t { All, Anchor, Top, Strand } kind = Strand;
-    uint8_t q = 0;  // Anchor: how many of the smallest go with the largest
-  };
-  static_assert(kMaxRescueInputs - 1 <= std::numeric_limits<uint8_t>::max(), "Step::q holds a batch's small outputs");
-  struct Best {
-    uint64_t lost = 0;          // unmigrated value plus every fee
-    std::size_t batches = 0;
-    Step step;
-  };
-
-  uint64_t sum(std::size_t lo, std::size_t hi) const { return m_prefix[hi] - m_prefix[lo]; }
-  static std::size_t transactionsFor(std::size_t n) {
-    return (n + kMaxRescueInputs - 1) / kMaxRescueInputs;
-  }
-
-  // The batches every plan of n outputs needs keep the later ones full: the
-  // first takes r outputs, the largest and r - 1 smallest, or more smallest
-  // ones when those do not pay its fee.
-  static std::size_t firstQ(std::size_t n) {
-    return n - (transactionsFor(n) - 1) * kMaxRescueInputs - 1;
-  }
-
-  // The smallest lo a slice can have after `depth` anchor batches.
-  std::size_t firstLo(std::size_t depth) const {
-    const std::size_t floor = m_in.size() + (kMaxRescueInputs - 1) * depth;
-    const std::size_t full = kMaxRescueInputs * transactionsFor(m_in.size());
-    return floor > full ? floor - full : 0;
-  }
-
-  Best last(std::size_t lo, std::size_t hi) const {
-    if (lo == hi) return Best{0, 0, Step{Step::All, 0}};
-    if (sum(lo, hi) > m_fee) return Best{m_fee, 1, Step{Step::All, 0}};
-    return Best{sum(lo, hi), 0, Step{Step::Strand, 0}};
-  }
-
-  bool topPays(std::size_t hi) const { return sum(hi - kMaxRescueInputs, hi) > m_fee; }
-
-  Step fixedStep(std::size_t lo, std::size_t hi) const {
-    if (hi - lo <= kMaxRescueInputs) return last(lo, hi).step;
-    return topPays(hi) ? Step{Step::Top, 0} : Step{Step::Strand, 0};
-  }
-
-  // [lo, hi) with more than cap outputs where no anchor batch pays: the largest
-  // cap go together while they pay. Their sums only fall from one such batch to
-  // the next, so the batches that pay come first and are counted by bisection.
-  Best fixedBest(std::size_t lo, std::size_t hi) const {
-    const std::size_t tops = transactionsFor(hi - lo) - 1;  // until at most cap are left
-    std::size_t paying = 0;
-    std::size_t end = tops;
-    while (paying < end) {
-      const std::size_t mid = paying + (end - paying) / 2;
-      if (topPays(hi - mid * kMaxRescueInputs)) {
-        paying = mid + 1;
-      } else {
-        end = mid;
-      }
-    }
-    const std::size_t rest = hi - paying * kMaxRescueInputs;
-    Best b = paying == tops ? last(lo, rest) : Best{sum(lo, rest), 0, Step{Step::Strand, 0}};
-    b.lost += paying * m_fee;
-    b.batches += paying;
-    if (paying != 0) b.step = Step{Step::Top, 0};
-    return b;
-  }
-
-  // Each slice's plan that delivers the most value (the least lost to fees and
-  // to outputs left behind), then the fewest transactions, then the fewest
-  // small outputs in its first batch, deepest slices first. Every batch that
-  // pays its fee delivers something, so a slice is left behind only when
-  // nothing in it can pay.
-  void search() {
-    const std::size_t n = m_in.size();
-    const std::size_t depths = transactionsFor(n);
-    m_steps.resize(depths);
-    std::vector<Best> next;
-    std::vector<Best> here;
-    for (std::size_t d = depths; d-- > 0;) {
-      const std::size_t first = firstLo(d);
-      const std::size_t hi = n - d;
-      here.assign((kMaxRescueInputs - 1) * d - first + 1, Best{});
-      for (std::size_t lo = first; lo <= (kMaxRescueInputs - 1) * d; ++lo) {
-        Best& b = here[lo - first];
-        if (hi - lo <= kMaxRescueInputs) {
-          b = last(lo, hi);
-          continue;
-        }
-        const std::size_t nextFirst = firstLo(d + 1);
-        const uint64_t largest = m_in[hi - 1].amount;
-        bool paid = false;
-        for (std::size_t q = firstQ(hi - lo); q < kMaxRescueInputs; ++q) {
-          if (largest + sum(lo, lo + q) <= m_fee) continue;
-          if (lo + q < nextFirst || lo + q - nextFirst >= next.size()) {
-            throw std::logic_error("deposit migration: slice outside the search");
-          }
-          const Best& rest = next[lo + q - nextFirst];
-          const Best candidate{m_fee + rest.lost, rest.batches + 1, Step{Step::Anchor, uint8_t(q)}};
-          if (!paid || candidate.lost < b.lost ||
-              (candidate.lost == b.lost && candidate.batches < b.batches)) {
-            b = candidate;
-            paid = true;
-          }
-        }
-        if (!paid) b = fixedBest(lo, hi);
-      }
-      m_steps[d].resize(here.size());
-      for (std::size_t i = 0; i < here.size(); ++i) m_steps[d][i] = here[i].step;
-      next.swap(here);
-    }
-  }
-
-  const std::vector<PqSpendInput>& m_in;
-  uint64_t m_fee;
-  std::vector<uint64_t> m_prefix;
-  std::vector<std::vector<Step>> m_steps;  // [depth][lo - firstLo(depth)]
-};
-
-DepositMigrationBatches planDepositBatches(const std::vector<PqSpendInput>& sorted, uint64_t fee) {
-  return DepositBatchPlanner(sorted, fee).plan();
+  std::reverse(out.batches.begin(), out.batches.end());
+  out.unmigrated.assign(sorted.begin(), sorted.begin() + hi);
+  return out;
 }
 
 PqDepositMigrationPlan describeDepositPlan(const std::vector<PqSpendInput>& legacy,
@@ -901,7 +751,8 @@ PqDepositMigrationPlan describeDepositPlan(const std::vector<PqSpendInput>& lega
   if (plan.unmigratedInputs != 0) {
     plan.unmigratedReason = std::to_string(plan.unmigratedInputs) +
         " output(s) worth " + std::to_string(plan.unmigratedAmount) +
-        " together cannot pay the fee of one migration transaction (" + std::to_string(fee) + ")";
+        " stay as they are: any migration transaction of them is worth no more than its fee (" +
+        std::to_string(fee) + ")";
   }
   return plan;
 }
