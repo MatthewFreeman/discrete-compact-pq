@@ -165,7 +165,11 @@ export class Quotes {
 }
 
 /** Process-wide state behind the write tools. */
-export interface Runtime { ledger?: Ledger; quotes: Quotes }
+export interface Runtime {
+  ledger?: Ledger;
+  quotes: Quotes;
+  registration?: { started: number; done?: { hash?: string; error?: string } };
+}
 
 export function makeRuntime(cfg: Config): Runtime {
   return { ledger: cfg.send ? new Ledger(cfg.send, cfg) : undefined, quotes: new Quotes() };

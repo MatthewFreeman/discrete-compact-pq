@@ -37,6 +37,7 @@ async function mock(opts = {}) {
         if (opts.hang) { req.socket.destroy(); return; }
         return r({ transactionHash: HASH, paymentProofs: ["proof1"] });
       case "consolidateOutputs": return r({ transactionHash: HASH, inputs: 9, amount: 500, fee: 1 });
+      case "registerAccount": setTimeout(() => r({ transactionHash: HASH }), opts.grindMs ?? 0); return;
       case "signMessage": return r({ address: "tdisc1own", signature: "sig" });
       case "createDepositAddress": return r({ address: "101-1-GOOD-7-C", index: 7 });
       case "/sendrawtransaction": return r({ status: "OK" });
@@ -213,6 +214,27 @@ test("a service wallet gets an explicit change address", async () => {
   assert.equal((await call("xds_wallet_prepare_payment", pay("1"))).data.change_address, "tdisc1own");
   assert.equal((await call("xds_wallet_prepare_payment", pay("1", ADDR, { from: ["2"] }))).data.change_address, null);
   await c.close(); m.srv.close();
+});
+
+test("a slow registration runs in the background and starts only once", async () => {
+  const m = await mock({ grindMs: 7000 });
+  const { c, call } = await connect(m, { XDS_TIMEOUT_MS: "1000" });
+  assert.equal((await call("xds_wallet_register_account")).data.state, "working");
+  assert.equal((await call("xds_wallet_register_account")).data.state, "working");
+  await new Promise((ok) => setTimeout(ok, 2500));
+  assert.deepEqual((await call("xds_wallet_register_account")).data, { state: "submitted", transaction_hash: HASH });
+  assert.equal(m.count("registerAccount"), 1);
+  await c.close(); m.srv.close();
+});
+
+test("a wallet that is down is a certain non-send and frees the limit", async () => {
+  const m = await mock();
+  const { c, call } = await connect(m);
+  const q = await call("xds_wallet_prepare_payment", pay("3"));
+  m.srv.closeAllConnections(); await new Promise((ok) => m.srv.close(ok));
+  assert.match((await call("xds_wallet_send_payment", { quote_id: q.data.quote_id })).text, /^Not sent/);
+  assert.equal((await call("xds_wallet_spending")).data.used_24h_xds, "0.00");
+  await c.close();
 });
 
 test("a damaged journal stops sending", async () => {

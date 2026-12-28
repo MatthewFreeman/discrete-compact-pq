@@ -1,3 +1,5 @@
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import type { Endpoint, Permission } from "./config.js";
 
 export class RpcError extends Error {
@@ -13,32 +15,48 @@ function authHeader(ep: Endpoint): Record<string, string> {
   return { Authorization: `Basic ${b}` };
 }
 
-async function post(ep: Endpoint, path: string, body: unknown, timeoutMs: number): Promise<unknown> {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(ep.url + path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeader(ep) },
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    });
-    const text = await res.text();
-    if (res.status === 401) throw new RpcError("Authentication failed (check *_USER / *_PASSWORD)");
-    if (!res.ok) throw new RpcError(`HTTP ${res.status} from ${path}: ${text.slice(0, 200)}`);
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new RpcError(`Non-JSON reply from ${path}: ${text.slice(0, 200)}`);
+const NOT_SENT = new Set(["ECONNREFUSED", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH"]);
+
+// node:http rather than fetch: fetch gives up after 5 minutes without response headers
+// whatever timeout is asked for, and walletd can grind a registration for longer.
+function post(ep: Endpoint, path: string, body: unknown, timeoutMs: number): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const url = new URL(ep.url + path);
+    const data = Buffer.from(JSON.stringify(body));
+    const req = (url.protocol === "https:" ? httpsRequest : httpRequest)(
+      url,
+      { method: "POST", agent: false, headers: { "Content-Type": "application/json", "Content-Length": data.length, ...authHeader(ep) } },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("error", failed);
+        res.on("aborted", () => failed(new Error("connection closed early")));
+        res.on("end", () => {
+          clearTimeout(t);
+          const text = Buffer.concat(chunks).toString("utf8");
+          const status = res.statusCode ?? 0;
+          if (status === 401) return reject(new RpcError("Authentication failed (check *_USER / *_PASSWORD)", undefined, true));
+          if (status < 200 || status > 299) return reject(new RpcError(`HTTP ${status} from ${path}: ${text.slice(0, 200)}`));
+          try {
+            resolve(JSON.parse(text));
+          } catch {
+            reject(new RpcError(`Non-JSON reply from ${path}: ${text.slice(0, 200)}`));
+          }
+        });
+      },
+    );
+    const t = setTimeout(() => {
+      reject(new RpcError(`Timed out after ${timeoutMs} ms calling ${ep.url}${path}`));
+      req.destroy();
+    }, timeoutMs);
+    function failed(e: Error) {
+      clearTimeout(t);
+      const code = (e as NodeJS.ErrnoException).code;
+      reject(new RpcError(`Cannot reach ${ep.url}: ${code ?? e.message}`, undefined, code !== undefined && NOT_SENT.has(code)));
     }
-  } catch (e) {
-    if (e instanceof RpcError) throw e;
-    if ((e as Error).name === "AbortError") throw new RpcError(`Timed out after ${timeoutMs} ms calling ${ep.url}${path}`);
-    const cause = (e as any).cause?.code;
-    throw new RpcError(`Cannot reach ${ep.url}: ${cause ?? (e as Error).message}`, undefined, cause === "ECONNREFUSED" || cause === "ENOTFOUND");
-  } finally {
-    clearTimeout(t);
-  }
+    req.on("error", failed);
+    req.end(data);
+  });
 }
 
 let nextId = 1;
@@ -108,7 +126,7 @@ export const WALLET_GATED: Readonly<Record<string, Permission>> = {
 // These build, prove or grind before they answer. Giving up early would leave the outcome unknown.
 const SLOW_MS: Readonly<Record<string, number>> = {
   prepareTransaction: 120_000, sendTransaction: 120_000, consolidateOutputs: 120_000,
-  registerAccount: 600_000, save: 120_000, rescan: 120_000,
+  registerAccount: 6 * 3600_000, save: 120_000, rescan: 120_000,
 };
 
 export class WalletClient {

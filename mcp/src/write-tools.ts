@@ -38,7 +38,7 @@ async function confirmWithUser(server: McpServer, cfg: Config, message: string) 
   if (r.action !== "accept" || r.content?.approve !== true) throw new Error("Not done: the user did not approve.");
 }
 
-export function registerManageTools(server: McpServer, wallet: WalletClient, cfg: Config) {
+export function registerManageTools(server: McpServer, wallet: WalletClient, cfg: Config, rt: Runtime) {
   server.registerTool(
     "xds_wallet_create_deposit",
     {
@@ -60,17 +60,40 @@ export function registerManageTools(server: McpServer, wallet: WalletClient, cfg
     {
       title: "Register the account number",
       description:
-        "Register this wallet's short account number (H-I-A-C) on chain. Free: it grinds an anti-spam proof of work instead of paying, which can take minutes. " +
-        "Public and permanent. The number resolves once the registration is 10 blocks deep.",
+        "Register this wallet's short account number (H-I-A-C) on chain. Free: walletd grinds an anti-spam proof of work instead of paying, " +
+        "which can take many minutes. It runs in the background and walletd answers nothing else meanwhile, so other wallet tools time out until it is done. " +
+        "Call this tool again to see how it is going. Public and permanent. The number resolves once the registration is 10 blocks deep.",
       inputSchema: {},
       annotations: CHANGES,
     },
     wrap(async () => {
+      const minutes = () => Math.round((Date.now() - rt.registration!.started) / 60_000);
+      if (rt.registration && !rt.registration.done) {
+        return ok({ state: "working", minutes: minutes() }, `Still working on the proof of work (${minutes()} min so far).`);
+      }
       const s = await wallet.call("getAccountStatus");
-      if (s.registered) return ok({ registered: true, account_number: s.accountNumber }, `Already registered as ${s.accountNumber}.`);
-      await confirmWithUser(server, cfg, `Register this wallet's account number on the Discrete ${cfg.network} chain? It is free, public and permanent.`);
-      const r = await wallet.call("registerAccount");
-      return ok({ registered: false, transaction_hash: r.transactionHash }, `Registration submitted in ${r.transactionHash}. Check xds_wallet_balance for the number once it is 10 blocks deep.`);
+      if (s.registered) return ok({ state: "registered", account_number: s.accountNumber }, `Registered as ${s.accountNumber}.`);
+      if (rt.registration?.done?.hash) {
+        return ok({ state: "submitted", transaction_hash: rt.registration.done.hash }, `Registration submitted in ${rt.registration.done.hash}; the number resolves once it is 10 blocks deep.`);
+      }
+      const failed = rt.registration?.done?.error;
+      if (failed) {
+        rt.registration = undefined;
+        throw new Error(`Registration failed: ${failed}. Calling this tool again starts a new attempt.`);
+      }
+      await confirmWithUser(server, cfg, `Register this wallet's account number on the Discrete ${cfg.network} chain? It is free, public and permanent. The wallet is busy until it is done, which can take many minutes.`);
+      const reg: NonNullable<Runtime["registration"]> = { started: Date.now() };
+      rt.registration = reg;
+      const work = wallet.call("registerAccount").then(
+        (r) => { reg.done = { hash: r.transactionHash }; },
+        (e) => { reg.done = { error: (e as Error).message }; },
+      );
+      // Report a quick result or an immediate refusal directly.
+      await Promise.race([work, new Promise((r) => setTimeout(r, 5000))]);
+      if (reg.done?.error) { rt.registration = undefined; throw new Error(`Registration failed: ${reg.done.error}`); }
+      return reg.done
+        ? ok({ state: "submitted", transaction_hash: reg.done.hash }, `Registration submitted in ${reg.done.hash}; the number resolves once it is 10 blocks deep.`)
+        : ok({ state: "working", minutes: 0 }, "Started. The wallet is busy until the proof of work is done; call this tool again to check.");
     }),
   );
 

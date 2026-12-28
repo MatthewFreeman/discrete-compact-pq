@@ -65,7 +65,7 @@ assert.ok((await shop("xds_wallet_prepare_payment", { recipients: [{ address: sh
 
 // 3. Account number, deposit address, payment to it.
 await shop("xds_wallet_register_account");
-const number = await until("account number", async () => (await shop("xds_wallet_balance")).account_number, 1_500_000);
+const number = await until("account number", async () => (await shop("xds_wallet_register_account", {}, true)).account_number, 5_400_000);
 const dep = await shop("xds_wallet_create_deposit");
 assert.equal((await payer("xds_resolve_account_number", { account_number: dep.address })).payable, true, number);
 const q2 = await payer("xds_wallet_prepare_payment", { recipients: [{ address: dep.address, amount_xds: "3.00" }] });

@@ -36,7 +36,7 @@ function buildServer(cfg: Config, rt: Runtime): McpServer {
   if (cfg.wallet) {
     const wallet = new WalletClient(cfg.wallet, cfg.timeoutMs, cfg.permissions);
     registerWalletTools(server, wallet, cfg);
-    if (cfg.permissions.has("manage")) registerManageTools(server, wallet, cfg);
+    if (cfg.permissions.has("manage")) registerManageTools(server, wallet, cfg, rt);
     if (cfg.permissions.has("sign")) registerSignTools(server, wallet, cfg);
     if (cfg.permissions.has("send")) registerSendTools(server, node, wallet, cfg, rt);
   }
