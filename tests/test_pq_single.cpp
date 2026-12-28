@@ -1009,8 +1009,8 @@ TEST(PqSingleWallet, DepositMigrationReportsExactlyWhatCannotPayAFee) {
 }
 
 TEST(PqSingleWallet, DepositMigrationRepeatsOneFixedPlanForLargeDeposits) {
-  // A spread of amounts, below and above the fee: one deposit within the
-  // exhaustively searched size (4 transactions) and one past it (10).
+  // A spread of amounts, below and above the fee, in deposits of 4 and of 10
+  // transactions.
   WalletFixture w;
   for (const std::size_t n : {std::size_t(1000), std::size_t(256 * 9 + 1)}) {
     SCOPED_TRACE(n);
@@ -1026,6 +1026,23 @@ TEST(PqSingleWallet, DepositMigrationRepeatsOneFixedPlanForLargeDeposits) {
     EXPECT_EQ(plan.unmigratedInputs, 0u);
     migrateToTheEnd(w, funded, req, /*checkConsensus=*/false);
   }
+}
+
+TEST(PqSingleWallet, DepositMigrationKeepsBatchesFullInADustedDepositOfTenTransactions) {
+  // Dado's measurement case: 2,305 outputs of 5 at a fee of 1000. No output
+  // pays alone and a full batch delivers 280, so the best plan is nine full
+  // batches and one output left behind, not the 111 a greedy first batch left.
+  WalletFixture w;
+  const uint32_t a = 9;
+  const PqDepositMigrationRequest req = migrationRequest(PqDepositScheme::AggregatedMultikey, a);
+  std::vector<Funded> funded;
+  for (uint32_t i = 0; i < 2305; ++i) funded.push_back(depositLegacy(w, req.scheme, a, 5, 20000 + i));
+  const PqDepositMigrationPlan plan = planPqDepositMigration(spendInputs(funded), req);
+  EXPECT_EQ(plan.batches, std::vector<std::size_t>(9, kMaxRescueInputs));
+  EXPECT_EQ(plan.unmigratedInputs, 1u);
+  EXPECT_EQ(plan.unmigratedAmount, 5u);
+  EXPECT_EQ(plan.migratedAmount, 9u * (5u * kMaxRescueInputs - kMigrationFee));
+  migrateToTheEnd(w, funded, req, /*checkConsensus=*/false);
 }
 
 TEST(PqSingleWallet, DepositMigrationNeedsRecoveryAndSingle) {

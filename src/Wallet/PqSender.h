@@ -223,8 +223,9 @@ PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
 //     the value that pays the fees is spread over the batches, and the later
 //     batches are full;
 //   * among such plans it picks the one that delivers the most value to the
-//     deposit (searched exhaustively up to 8 transactions; past that, the
-//     greedy batch that keeps every later batch full is taken first);
+//     deposit, then the one with the fewest transactions; the search is
+//     exhaustive for any size and visits at most kMaxRescueInputs slices of
+//     the deposit per transaction;
 //   * outputs that together cannot pay a fee are reported as unmigrated, with
 //     their exact amount and the reason, and are never spent.
 struct PqDepositMigrationRequest {
