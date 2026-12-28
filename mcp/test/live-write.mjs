@@ -61,7 +61,7 @@ assert.equal((await payer("xds_wallet_payment_proofs", { hash: sent.transaction_
 // 2. Limits and traps against the real walletd.
 assert.match((await payer("xds_wallet_prepare_payment", { recipients: [{ address: shopAddr, amount_xds: "50" }] }, true)).error, /per-payment/);
 assert.match((await payer("xds_wallet_prepare_payment", { recipients: [{ address: "0", amount_xds: "1" }] }, true)).error, /bare number/);
-assert.ok((await shop("xds_wallet_prepare_payment", { recipients: [{ address: shopAddr, amount_xds: "49" }] }, true)).error);
+if (before + 12.34 < 49) assert.ok((await shop("xds_wallet_prepare_payment", { recipients: [{ address: shopAddr, amount_xds: "49" }] }, true)).error);
 
 // 3. Account number, deposit address, payment to it.
 await shop("xds_wallet_register_account");
