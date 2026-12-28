@@ -1020,6 +1020,14 @@ TEST(PqSingleWallet, DepositMigrationOfAFullBatchFitsTheSizeCapInBothSchemes) {
       std::string why;
       EXPECT_TRUE(migrationAccepted(r, funded, req, &why)) << why;
     }
+    // One input: version, type, unlock height and input count (1 byte each); the
+    // key-carrying input; the output count, the destination (8-byte amount, unlock
+    // height, tag, KEM ciphertext, payload, commitment); empty extra; the proof
+    // with its 3-byte length.
+    const std::size_t oneInput = 4 + (1 + 32 + 1 + PQ_AUTH_PUB_SIZE + PQ_RHO_SIZE) + 1 +
+                                 (8 + 1 + 1 + PQ_KEM_CIPHERTEXT_SIZE + PQ_ENC_PAYLOAD_SIZE + 32) + 1 +
+                                 3 + proofSize;
+    EXPECT_EQ(sizes[1], oneInput);
     // The input count's encoding grows by one byte at 128.
     EXPECT_EQ(sizes[127], sizes[1] + 126 * kRef);
     EXPECT_EQ(sizes[128], sizes[127] + kRef + 1);
