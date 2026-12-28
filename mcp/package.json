@@ -1,7 +1,7 @@
 {
   "name": "discrete-mcp",
-  "version": "0.1.0",
-  "description": "Read-only MCP server for the Discrete (XDS) node and walletd",
+  "version": "0.2.0",
+  "description": "MCP server for the Discrete (XDS) node and walletd",
   "type": "module",
   "bin": {
     "discrete-mcp": "dist/index.js"
@@ -19,7 +19,7 @@
   "private": true,
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

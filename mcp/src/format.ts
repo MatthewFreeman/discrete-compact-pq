@@ -14,6 +14,15 @@ export function xds(atomic: number | bigint | string | null | undefined): string
   return `${neg ? "-" : ""}${whole}.${frac}`;
 }
 
+/** Exact decimal XDS -> atomic units. No floats, no exponents, no signs, at most 2 decimals. */
+export function parseXds(s: string): bigint {
+  const m = /^(\d{1,12})(?:\.(\d{1,2}))?$/.exec(s.trim());
+  if (!m) throw new Error(`'${s}' is not an XDS amount (use digits with at most ${DECIMALS} decimals, e.g. 12.50)`);
+  const v = BigInt(m[1]) * 100n + BigInt((m[2] ?? "").padEnd(DECIMALS, "0"));
+  if (v <= 0n) throw new Error("Amount must be greater than zero");
+  return v;
+}
+
 export function iso(ts: number | null | undefined): string | null {
   if (!ts) return null;
   return new Date(ts * 1000).toISOString();

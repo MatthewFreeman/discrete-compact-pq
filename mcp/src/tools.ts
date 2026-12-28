@@ -5,9 +5,9 @@ import { NodeClient, WalletClient } from "./rpc.js";
 import { fail, iso, ok, parseAccountNumber, TARGET_SECONDS, xds } from "./format.js";
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
-const HASH = z.string().regex(/^[0-9a-fA-F]{64}$/, "64 hex characters");
+export const HASH = z.string().regex(/^[0-9a-fA-F]{64}$/, "64 hex characters");
 
-function wrap<A>(fn: (a: A) => Promise<ReturnType<typeof ok>>) {
+export function wrap<A>(fn: (a: A) => Promise<ReturnType<typeof ok>>) {
   return async (a: A) => {
     try {
       return await fn(a);
@@ -15,6 +15,24 @@ function wrap<A>(fn: (a: A) => Promise<ReturnType<typeof ok>>) {
       return fail(e);
     }
   };
+}
+
+/**
+ * Is this string something that can be paid on the node's network? An account number
+ * must resolve on chain to a registration whose fingerprint matches the one written in it.
+ */
+export async function checkDestination(node: NodeClient, address: string): Promise<{ payable: boolean; reason?: string }> {
+  const v = await node.call("validateaddress", { address });
+  if (!v.is_valid) return { payable: false, reason: "not a valid destination on this network" };
+  if (/^t?disc1/.test(address)) return { payable: true };
+  const coords = parseAccountNumber(address);
+  if (!coords) return { payable: false, reason: "not a PQ address or account number" };
+  const r = await node.call("resolveaccountnumber", { block_height: coords.height, tx_index: coords.txIndex });
+  if (!r.found) return { payable: false, reason: "no registration found for that account number (it may be less than 10 blocks deep)" };
+  if (String(r.account_number ?? "").split("-")[2] !== address.split("-")[2]) {
+    return { payable: false, reason: "the account number's fingerprint does not match its registration" };
+  }
+  return { payable: true };
 }
 
 function header(h: any) {
@@ -375,6 +393,80 @@ export function registerNodeTools(server: McpServer, node: NodeClient, cfg: Conf
       return ok({ summary, blocks: rows }, `Blocks ${start}-${end}: mean block time ${summary.mean_block_seconds ?? "n/a"} s (target ${TARGET_SECONDS}).`);
     }),
   );
+
+  server.registerTool(
+    "xds_peers",
+    {
+      title: "Node peers",
+      description: "The configured node's current connections (address, direction, height, state) and how many peers it knows. A node in restricted mode refuses this.",
+      inputSchema: {},
+      annotations: READ_ONLY,
+    },
+    wrap(async () => {
+      const [c, p] = await Promise.all([node.get("/getconnections"), node.get("/getpeers")]);
+      const connections = (c.connections ?? []).slice(0, cfg.maxRange).map((x: any) => ({
+        address: `${x.remote_ip}:${x.remote_port}`,
+        incoming: x.is_incoming,
+        state: x.state,
+        height: x.remote_blockchain_height,
+        connected_since: iso(x.started),
+      }));
+      const known = { anchor: p.anchor_peers?.length ?? 0, white: p.white_peers?.length ?? 0, gray: p.gray_peers?.length ?? 0 };
+      return ok({ connections, known_peers: known }, `${(c.connections ?? []).length} connections, ${known.white} known good peers.`);
+    }),
+  );
+
+  server.registerTool(
+    "xds_alt_blocks",
+    {
+      title: "Alternative blocks",
+      description: "Blocks the configured node holds that are not on its main chain. Use to look into forks and orphaned blocks.",
+      inputSchema: {},
+      annotations: READ_ONLY,
+    },
+    wrap(async () => {
+      const all = (await node.call("getaltblockslist")).alt_blocks ?? [];
+      const blocks = all.slice(0, cfg.maxRange).map((b: any) => ({
+        height: b.height, hash: b.hash, time: iso(b.timestamp), txs: b.transactions_count, size: b.cumulative_size, difficulty: b.difficulty,
+      }));
+      return ok({ count: all.length, blocks }, `${all.length} alternative blocks.`);
+    }),
+  );
+
+  server.registerTool(
+    "xds_find_by_payment_id",
+    {
+      title: "Transactions by payment id",
+      description: "Hashes of all transactions on chain that carry a payment id. Anyone can put any payment id on a transaction, so this does not prove who paid or how much.",
+      inputSchema: { payment_id: HASH },
+      annotations: READ_ONLY,
+    },
+    wrap(async ({ payment_id }) => {
+      const all = (await node.call("gettransactionhashesbypaymentid", { paymentId: payment_id })).transactionHashes ?? [];
+      return ok({ count: all.length, transaction_hashes: all.slice(0, cfg.maxRange) }, `${all.length} transactions with that payment id.`);
+    }),
+  );
+
+  server.registerTool(
+    "xds_blocks_by_time",
+    {
+      title: "Blocks in a time window",
+      description: `Hashes of blocks mined between two moments (at most ${cfg.maxRange}). Use to find what was happening on chain at a given time.`,
+      inputSchema: {
+        from: z.string().datetime({ offset: true }).describe("ISO 8601 with time zone, e.g. 2026-12-01T00:00:00Z"),
+        to: z.string().datetime({ offset: true }),
+      },
+      annotations: READ_ONLY,
+    },
+    wrap(async ({ from, to }) => {
+      const a = Math.floor(Date.parse(from) / 1000);
+      const b = Math.floor(Date.parse(to) / 1000);
+      if (a > b) throw new Error("'from' is after 'to'");
+      const r = await node.call("getblockshashesbytimestamps", { timestampBegin: a, timestampEnd: b, limit: cfg.maxRange });
+      const hashes = r.blockHashes ?? [];
+      return ok({ total_in_window: r.count, block_hashes: hashes }, `${hashes.length} blocks between ${from} and ${to}.`);
+    }),
+  );
 }
 
 const TX_STATE = ["succeeded", "failed", "cancelled", "created", "deleted"];
@@ -539,6 +631,39 @@ export function registerWalletTools(server: McpServer, wallet: WalletClient, cfg
         deposits: (r.addresses ?? []).map((a: string, k: number) => ({ index: r.indices?.[k], address: a })),
       };
       return ok(data, `${data.deposit_count} deposit addresses (${data.scheme}${data.view_only ? ", view-only" : ""}).`);
+    }),
+  );
+
+  server.registerTool(
+    "xds_wallet_payment_proofs",
+    {
+      title: "Proofs for a sent payment",
+      description:
+        "The payment proofs the connected wallet kept for a transaction it sent: destination, amount and a proof string for each recipient. " +
+        "A proof lets anyone who has it confirm that payment with xds_check_payment_proof, so give it only to whom the user names.",
+      inputSchema: { hash: HASH },
+      annotations: { ...READ_ONLY, openWorldHint: false },
+    },
+    wrap(async ({ hash }) => {
+      const e = (await wallet.call("getPaymentProofs", { transactionHash: hash })).entries ?? [];
+      return ok(
+        { proofs: e.map((p: any) => ({ address: p.address, amount_xds: xds(p.amount), state: p.state, proof: p.proof })) },
+        e.length ? `${e.length} payment proofs.` : "The wallet has no proofs for that transaction.",
+      );
+    }),
+  );
+
+  server.registerTool(
+    "xds_wallet_owns_address",
+    {
+      title: "Is this address ours?",
+      description: "Whether an address or deposit number belongs to the connected wallet.",
+      inputSchema: { address: z.string().min(1).max(8000) },
+      annotations: { ...READ_ONLY, openWorldHint: false },
+    },
+    wrap(async ({ address }) => {
+      const r = await wallet.call("hasAddress", { address });
+      return ok({ is_ours: !!r.isOurs }, r.isOurs ? "Yes, it belongs to this wallet." : "No, it does not belong to this wallet.");
     }),
   );
 }

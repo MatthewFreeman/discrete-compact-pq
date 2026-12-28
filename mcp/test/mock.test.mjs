@@ -41,7 +41,7 @@ test("tools over stdio against a mock node and walletd", async () => {
   }));
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name).sort();
-  assert.equal(names.length, 16);
+  assert.equal(names.length, 22);
   for (const t of tools) assert.equal(t.annotations?.readOnlyHint, true, t.name);
   for (const n of names) assert.ok(!/send|transfer|sign|key|seed|export|mining|stop/.test(n), n);
 
