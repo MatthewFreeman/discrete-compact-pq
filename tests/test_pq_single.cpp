@@ -48,6 +48,7 @@
 #include "PqTxType.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -940,27 +941,30 @@ TEST(PqSingleWallet, DepositMigrationAt256And257OutputsMovesWhatIsWorthAFee) {
   // over a fee. In 256 outputs it rides in the one full batch. In 257, the other
   // 256 fill a batch, so it needs a transaction of its own: worth just under
   // the fee it stays, since moving it would cost more than it brings; worth
-  // just over, it goes.
+  // just over, it goes. Every batch is built and checked by consensus, in both
+  // deposit schemes.
   WalletFixture w;
   struct Case { std::size_t n; uint64_t smallest; std::vector<std::size_t> batches; std::size_t left; };
   const std::vector<Case> cases = {{256, kMigrationFee - 1, {256}, 0},
                                    {257, kMigrationFee - 1, {256}, 1},
                                    {257, kMigrationFee + 1, {1, 256}, 0}};
   uint32_t id = 3000;
+  for (const auto scheme : {PqDepositScheme::SingleKeyIndex, PqDepositScheme::AggregatedMultikey})
   for (const Case& c : cases) {
     const std::size_t n = c.n;
+    SCOPED_TRACE(static_cast<int>(scheme));
     SCOPED_TRACE(n);
     SCOPED_TRACE(c.smallest);
     const uint32_t a = 5;
     std::vector<Funded> funded;
     for (std::size_t i = 0; i + 1 < n; ++i) {
-      funded.push_back(depositLegacy(w, PqDepositScheme::AggregatedMultikey, a, 3000, id++));
+      funded.push_back(depositLegacy(w, scheme, a, 3000, id++));
     }
-    const Funded dust = depositLegacy(w, PqDepositScheme::AggregatedMultikey, a, c.smallest, id++);
+    const Funded dust = depositLegacy(w, scheme, a, c.smallest, id++);
     funded.push_back(dust);
-    const Funded other = depositLegacy(w, PqDepositScheme::AggregatedMultikey, a + 1, 5000, id++);
+    const Funded other = depositLegacy(w, scheme, a + 1, 5000, id++);
     funded.push_back(other);
-    const PqDepositMigrationRequest req = migrationRequest(PqDepositScheme::AggregatedMultikey, a);
+    const PqDepositMigrationRequest req = migrationRequest(scheme, a);
 
     const PqDepositMigrationPlan plan = planPqDepositMigration(spendInputs(funded), req);
     EXPECT_EQ(plan.legacyInputs, n);
@@ -981,6 +985,52 @@ TEST(PqSingleWallet, DepositMigrationAt256And257OutputsMovesWhatIsWorthAFee) {
     EXPECT_FALSE(spends(first, other));
 
     migrateToTheEnd(w, funded, req, /*checkConsensus=*/true);
+  }
+}
+
+TEST(PqSingleWallet, DepositMigrationOfAFullBatchFitsTheSizeCapInBothSchemes) {
+  // The planner's model takes any batch of up to kMaxRescueInputs outputs as
+  // buildable; the builder checks MAX_PQ_TX_SIZE only afterwards. A batch is one
+  // deposit, so one key: the first input carries the 1952-byte key, every other
+  // one names it (key reference: tag, outpoint, key index, rho), and the
+  // transaction carries one xi-proof. So the size grows by exactly one key
+  // reference per input, and a full batch fits with room for the largest
+  // xi-proof the parser accepts and the widest output index.
+  WalletFixture w;
+  const std::size_t kRef = 1 + 32 + 1 + 1 + 32;  // tag, txid, out index, key index 0, rho
+  const std::size_t kRefWorst = 1 + 32 + 5 + 1 + 32;  // a 32-bit out index takes 5 bytes
+  for (const auto scheme : {PqDepositScheme::SingleKeyIndex, PqDepositScheme::AggregatedMultikey}) {
+    SCOPED_TRACE(static_cast<int>(scheme));
+    const uint32_t a = 4;
+    const PqDepositMigrationRequest req = migrationRequest(scheme, a);
+    // One large output keeps the destination amount's encoding the same length
+    // for every batch size, so the sizes differ only by the inputs.
+    std::vector<Funded> funded = {depositLegacy(w, scheme, a, uint64_t(1) << 50, 40000)};
+    std::vector<std::size_t> sizes(kMaxRescueInputs + 1, 0);
+    std::size_t proofSize = 0;
+    for (std::size_t n = 1; n <= kMaxRescueInputs; ++n) {
+      if (n > 1) funded.push_back(depositLegacy(w, scheme, a, kMigrationFee + 1, 40000 + uint32_t(n)));
+      if (n != 1 && n != 127 && n != 128 && n != kMaxRescueInputs) continue;
+      SCOPED_TRACE(n);
+      const PqDepositMigrationResult r = buildPqDepositMigration(spendInputs(funded), w.me, req);
+      ASSERT_EQ(r.selected.size(), n);
+      ASSERT_EQ(r.transaction.tx.pqXiProofs.size(), 1u);
+      proofSize = r.transaction.tx.pqXiProofs[0].size();
+      sizes[n] = toBinaryArray(r.transaction.tx).size();
+      std::string why;
+      EXPECT_TRUE(migrationAccepted(r, funded, req, &why)) << why;
+    }
+    // The input count's encoding grows by one byte at 128.
+    EXPECT_EQ(sizes[127], sizes[1] + 126 * kRef);
+    EXPECT_EQ(sizes[128], sizes[127] + kRef + 1);
+    EXPECT_EQ(sizes[kMaxRescueInputs], sizes[128] + (kMaxRescueInputs - 128) * kRef);
+    const std::size_t worst = sizes[kMaxRescueInputs] + (kMaxRescueInputs - 1) * (kRefWorst - kRef) +
+                              (P::MAX_XI_PROOF_SIZE - proofSize);  // both lengths take 3 bytes
+    EXPECT_LE(worst, P::MAX_PQ_TX_SIZE);
+    std::printf("deposit migration, scheme %d: 1 input %zu B, 256 inputs %zu B (xi-proof %zu B), "
+                "worst case %zu B of %llu\n",
+                static_cast<int>(scheme), sizes[1], sizes[kMaxRescueInputs], proofSize, worst,
+                static_cast<unsigned long long>(P::MAX_PQ_TX_SIZE));
   }
 }
 
