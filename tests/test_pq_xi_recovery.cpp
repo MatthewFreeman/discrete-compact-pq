@@ -29,10 +29,18 @@
 #include "CryptoNoteConfig.h"
 #include "PqTxType.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
+
+#include "xi_proof.h"
 
 #ifdef ERROR
 #undef ERROR  // windows.h; clashes with Logging::ERROR
@@ -569,6 +577,200 @@ TEST_F(PqXiRecoveryProof, KnownBadProofsAreRejectedFromTheCacheWithoutRework) {
   before = CryptoPQ::xiProofVerificationCount();
   EXPECT_FALSE(CryptoPQ::xiProofVerify(a.pub, ctx, proof.data(), proof.size() - 1));
   EXPECT_EQ(CryptoPQ::xiProofVerificationCount(), before);
+}
+
+// --- Full-block replay (spec 8.3 item 4) ------------------------------------------
+//
+// What a node does on one core with the recovery transactions of a block that holds
+// MAX_XI_PROOFS_PER_BLOCK proofs (five transactions of four key groups): parse each
+// transaction from its wire bytes, run the semantic check, and run the input check, which
+// verifies every xi-proof and the per-proof fee floor. Two blocks: all twenty proofs valid,
+// and the last proof rejected by the final challenge comparison, so the block fails only
+// after all the work. It prints the numbers and asserts only the verdicts and the
+// verification counts; docs/auth-resilience/XI-BLOCK-BUDGET.md states the budget they
+// are judged against. Header, PoW and UTXO lookups are not in it: inputs come resolved.
+//
+// DISCRETE_XI_REPLAY_SAMPLES: warm samples per block (default 1). DISCRETE_XI_FIELDS: one
+// field code by name (default: every code this CPU can run, the portable one last).
+
+namespace {
+
+std::string cpuName() {
+  std::ifstream in("/proc/cpuinfo");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("model name", 0) == 0 || line.rfind("Model", 0) == 0) {
+      const auto colon = line.find(':');
+      if (colon != std::string::npos && colon + 2 <= line.size()) return line.substr(colon + 2);
+    }
+  }
+  return "unknown";
+}
+
+#ifdef __linux__
+// Peak resident memory (Linux): reset the high-water mark, run, read it back.
+long statusKib(const char* field) {
+  std::ifstream in("/proc/self/status");
+  std::string line;
+  const std::string key = std::string(field) + ":";
+  while (std::getline(in, line)) {
+    if (line.rfind(key, 0) == 0) return std::strtol(line.c_str() + key.size(), nullptr, 10);
+  }
+  return -1;
+}
+bool resetPeak() {
+  std::ofstream out("/proc/self/clear_refs");
+  if (!out) return false;
+  out << "5";
+  out.flush();
+  return static_cast<bool>(out);
+}
+#endif
+
+struct ReplayBlock {
+  std::vector<BinaryArray> wire;
+  std::vector<std::vector<PqResolvedInput>> resolved;
+  std::size_t bytes = 0;
+};
+
+// Parse, semantic check and input check of every transaction, in block order. Returns
+// the number of transactions accepted before the first refusal.
+std::size_t replay(const ReplayBlock& block, double* parseMs) {
+  using Clock = std::chrono::steady_clock;
+  double parse = 0;
+  std::size_t accepted = 0;
+  for (std::size_t t = 0; t < block.wire.size(); ++t) {
+    const auto t0 = Clock::now();
+    Transaction tx;
+    const bool parsed = fromBinaryArray(tx, block.wire[t]);
+    parse += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    if (!parsed) break;
+    std::string err;
+    std::vector<Crypto::Hash> nullifiers;
+    if (!checkPqTransactionSemantic(tx, &err)) break;
+    if (!checkPqTransactionInputs(tx, block.resolved[t], P::MINIMUM_FEE, &nullifiers, &err,
+                                  recoveryContext())) {
+      break;
+    }
+    ++accepted;
+  }
+  if (parseMs) *parseMs = parse;
+  return accepted;
+}
+
+double percentile(std::vector<double> v, double q) {
+  if (v.empty()) return 0;
+  std::sort(v.begin(), v.end());
+  std::size_t rank = static_cast<std::size_t>(q * v.size() + 0.999999);
+  if (rank < 1) rank = 1;
+  if (rank > v.size()) rank = v.size();
+  return v[rank - 1];
+}
+
+}  // namespace
+
+TEST(PqXiRecoveryReplay, FullBlockOfProofsOnOneCore) {
+  constexpr std::size_t kGroups = P::MAX_XI_PROOFS_PER_TX;
+  constexpr std::size_t kTxs = P::MAX_XI_PROOFS_PER_BLOCK / P::MAX_XI_PROOFS_PER_TX;
+  static_assert(kTxs * kGroups == P::MAX_XI_PROOFS_PER_BLOCK, "the block is whole transactions");
+  const char* samplesEnv = std::getenv("DISCRETE_XI_REPLAY_SAMPLES");
+  const int samples = samplesEnv ? std::max(1, std::atoi(samplesEnv)) : 1;
+
+  // Twenty distinct keys, one input each, four key groups per transaction.
+  std::vector<Owner> owners;
+  for (std::size_t i = 0; i < kTxs * kGroups; ++i) {
+    owners.push_back(ownerOf(static_cast<uint8_t>(31 + 2 * i), static_cast<uint8_t>(5 * i + 2)));
+  }
+  const uint64_t fee = P::pqRecoveryFeeFloor(P::MINIMUM_FEE, 0, kGroups);
+  std::vector<Built> txs;
+  for (std::size_t t = 0; t < kTxs; ++t) {
+    std::vector<Funded> funded;
+    std::vector<const Owner*> who;
+    for (std::size_t g = 0; g < kGroups; ++g) {
+      const std::size_t i = t * kGroups + g;
+      funded.push_back(fundedBy(owners[i].pub, 1000000 + i, static_cast<uint32_t>(200 + i)));
+      who.push_back(&owners[i]);
+    }
+    txs.push_back(buildRecovery(funded, who, fee));
+    ASSERT_EQ(kGroups, txs.back().tx.pqXiProofs.size());
+  }
+
+  auto blockOf = [&](const std::vector<Built>& from) {
+    ReplayBlock b;
+    for (const Built& x : from) {
+      b.wire.push_back(toBinaryArray(x.tx));
+      b.resolved.push_back(x.resolved);
+      b.bytes += b.wire.back().size();
+      EXPECT_LE(b.wire.back().size(), P::MAX_PQ_TX_SIZE);
+    }
+    return b;
+  };
+  const ReplayBlock valid = blockOf(txs);
+  EXPECT_LE(valid.bytes, P::MAX_BLOCK_SIZE_INITIAL);
+
+  // The rejected block: the last proof altered inside its body, a fresh position for
+  // every sample so the known-bad cache never answers.
+  std::size_t tamper = 0;
+  auto lastRejected = [&]() {
+    std::vector<Built> copy = txs;
+    std::vector<uint8_t>& proof = copy.back().tx.pqXiProofs.back();
+    const std::size_t span = proof.size() / 2;
+    proof[proof.size() / 4 + (tamper++ * 997) % span] ^= 0x10;
+    return blockOf(copy);
+  };
+
+  std::vector<std::string> codes;
+  if (const char* only = std::getenv("DISCRETE_XI_FIELDS")) {
+    codes.push_back(only);
+  } else {
+    ASSERT_EQ(0, xi_proof_init());
+    for (unsigned i = 0; const char* name = xi_proof_usable_fields(i); ++i) codes.push_back(name);
+  }
+  const std::string cpu = cpuName();
+#ifdef __linux__
+  const bool peakOk = resetPeak();
+#else
+  const bool peakOk = false;
+#endif
+  (void)peakOk;
+
+  for (const std::string& code : codes) {
+    ASSERT_EQ(0, xi_proof_select_fields(code.c_str())) << code;
+    for (const bool rejected : {false, true}) {
+      std::vector<double> warm;
+      double cold = 0, parse = 0;
+      long peakDelta = -1, hwm = -1;
+      for (int s = 0; s <= samples; ++s) {
+        const ReplayBlock block = rejected ? lastRejected() : valid;
+#ifdef __linux__
+        const long before = peakOk && resetPeak() ? statusKib("VmRSS") : -1;
+#endif
+        const uint64_t verifies = CryptoPQ::xiProofVerificationCount();
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::size_t ok = replay(block, &parse);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+#ifdef __linux__
+        if (before >= 0) {
+          hwm = std::max(hwm, statusKib("VmHWM"));
+          peakDelta = std::max(peakDelta, statusKib("VmHWM") - before);
+        }
+#endif
+        EXPECT_EQ(rejected ? kTxs - 1 : kTxs, ok) << code;
+        EXPECT_EQ(P::MAX_XI_PROOFS_PER_BLOCK, CryptoPQ::xiProofVerificationCount() - verifies) << code;
+        if (s == 0) cold = ms;
+        else warm.push_back(ms);
+      }
+      std::ostringstream line;
+      line << "[replay] cpu=\"" << cpu << "\" fields=" << code
+           << " block=" << (rejected ? "last-proof-rejected" : "valid")
+           << " txs=" << kTxs << " proofs=" << P::MAX_XI_PROOFS_PER_BLOCK << " bytes=" << valid.bytes
+           << " cold_ms=" << cold << " warm_n=" << warm.size()
+           << " warm_p50_ms=" << percentile(warm, 0.50) << " warm_p95_ms=" << percentile(warm, 0.95)
+           << " warm_max_ms=" << percentile(warm, 1.0) << " parse_ms=" << parse
+           << " peak_rss_delta_kib=" << peakDelta << " vmhwm_kib=" << hwm;
+      std::cout << line.str() << std::endl;
+    }
+  }
 }
 
 int main(int argc, char** argv) {

@@ -134,6 +134,19 @@ jobs:
       - name: Verify returned PQ transaction fees across reorg and restart
         run: ctest --test-dir build/security -C Release --output-on-failure -R '^ReturnedPqFeeTests$'
 
+      # Spec 8.3 item 4: a full one-core replay of a block of xi-proofs, valid and with
+      # the last proof rejected late, for every field code this runner can execute and the
+      # portable one alone. Three fresh processes give three cold samples. It reports; the
+      # budget is in docs/auth-resilience/XI-BLOCK-BUDGET.md.
+      - name: Replay a full block of xi-proofs on one core
+        run: |
+          bin="$(find build/security -name pq_xi_recovery_tests -type f | head -n 1)"
+          grep -m1 'model name' /proc/cpuinfo
+          for run in 1 2 3; do
+            DISCRETE_XI_REPLAY_SAMPLES=30 taskset -c 0 "$bin" \
+              --gtest_filter='PqXiRecoveryReplay.*' | grep '^\[replay\]'
+          done
+
   build-windows:
     name: Windows
     runs-on: windows-2022
