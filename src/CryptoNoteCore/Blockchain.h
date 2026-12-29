@@ -68,6 +68,7 @@ namespace CryptoNote {
     // Commit any pending batch write txn immediately.  Called at clean shutdown
     // and before operations that need fully-committed state.
     bool flushBatch();
+    bool finishInitialSync();
 
     // ITransactionValidator
     virtual bool checkTransactionInputs(const CryptoNote::Transaction& tx, BlockInfo& maxUsedBlock) override;
@@ -385,6 +386,7 @@ namespace CryptoNote {
     // ── Batch-commit state (Monero-style) ──────────────────────────────────
     // Blocks written into the currently-open batch write txn (0 = no open txn).
     uint32_t m_batchCount = 0;
+    bool m_initialSyncFinished = false;
     // True when the currently-open batch write txn was started with MDB_NOSYNC
     // (fast-sync mode).  Reset to false when the batch is committed or aborted.
     bool m_batchFastMode = false;
@@ -424,8 +426,7 @@ namespace CryptoNote {
     bool update_next_cumulative_size_limit();
 
     // ── Batch-commit helpers ────────────────────────────────────────────────
-    // True when the chain tip is more than 1 hour behind wall-clock time,
-    // meaning we are doing initial block download and should batch commits.
+    // Batch only during initial download with the tip over an hour behind.
     bool isSyncing() const;
     // Open a new LMDB write txn (+ enable MDB_NOSYNC) iff no batch is open.
     bool beginBatchIfNeeded();
