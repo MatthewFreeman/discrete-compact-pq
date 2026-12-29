@@ -110,7 +110,7 @@ export class NodeClient {
 export const WALLET_ALLOW = new Set([
   "getStatus", "getAddress", "getAddresses", "getAddressesCount", "getBalance", "getBalances",
   "getAccountStatus", "getTransactions", "getTransaction", "getTransactionHashes",
-  "getUnconfirmedTransactionHashes", "getDepositScheme", "listDepositAddressesPage",
+  "getUnconfirmedTransactionHashes", "getDepositScheme", "listDepositAddresses", "listDepositAddressesPage",
   "validateAddress", "verifyMessage", "hasAddress", "getPaymentProofs",
 ]);
 export const WALLET_GATED: Readonly<Record<string, Permission>> = {

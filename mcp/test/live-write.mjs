@@ -66,8 +66,23 @@ if (before + 12.34 < 49) assert.ok((await shop("xds_wallet_prepare_payment", { r
 // 3. Account number, deposit address, payment to it.
 await shop("xds_wallet_register_account");
 const number = await until("account number", async () => (await shop("xds_wallet_register_account", {}, true)).account_number, 5_400_000);
+const beforeIssue = await shop("xds_wallet_deposits", { limit: 1 });
 const dep = await shop("xds_wallet_create_deposit");
-assert.equal((await payer("xds_resolve_account_number", { account_number: dep.address })).payable, true, number);
+const page = await shop("xds_wallet_deposits", { offset: beforeIssue.deposit_count, limit: 1 });
+assert.equal(page.account_number, number);
+assert.equal(page.deposit_count, beforeIssue.deposit_count + 1);
+assert.deepEqual(page.deposits, [dep]);
+if (page.scheme === "aggregated-multikey") {
+  const address = await payer("xds_validate_address", { address: dep.address });
+  assert.equal(address.valid, true);
+  assert.equal(address.kind, "pq_address");
+} else {
+  assert.equal(page.scheme, "single-key-index");
+  const resolved = await payer("xds_resolve_account_number", { account_number: dep.address });
+  assert.equal(resolved.payable, true);
+  assert.equal(resolved.canonical_account_number, number);
+  assert.equal(resolved.deposit_index, dep.index);
+}
 const q2 = await payer("xds_wallet_prepare_payment", { recipients: [{ address: dep.address, amount_xds: "3.00" }] });
 await payer("xds_wallet_send_payment", { quote_id: q2.quote_id });
 await until("deposit", async () => Number((await shop("xds_wallet_balance", { deposit: dep.address })).available_xds) === 3);

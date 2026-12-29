@@ -611,8 +611,25 @@ export function registerWalletTools(server: McpServer, wallet: WalletClient, cfg
     wrap(async ({ offset, limit }) => {
       const [scheme, acct] = await Promise.all([wallet.call("getDepositScheme"), wallet.call("getAccountStatus")]);
       const base = { scheme: scheme.scheme, view_only: !!scheme.tracking, deposit_count: scheme.depositCount };
-      // walletd pages deposits only under a registered account number, and checks
-      // the caller's expected number and count so a stale view cannot mislabel deposits.
+      // Aggregated deposits are full PQ addresses, independent of registration.
+      // walletd only offers a full list for this scheme. Slice by issuance order.
+      if (scheme.scheme === "aggregated-multikey") {
+        const page = { ...base, account_number: acct.registered ? acct.accountNumber : null, offset };
+        if (offset >= scheme.depositCount) {
+          return ok({ ...page, deposits: [] }, "No deposit addresses on this page.");
+        }
+        if (scheme.tracking) throw new Error("A view-only wallet cannot derive aggregated deposit addresses.");
+        const { addresses, indices } = await wallet.call("listDepositAddresses");
+        if (!Array.isArray(addresses) || !Array.isArray(indices) ||
+            addresses.length !== scheme.depositCount || indices.length !== scheme.depositCount) {
+          throw new Error("Incomplete or changed deposit list. Request the page again.");
+        }
+        const deposits = addresses.slice(offset, offset + limit).map((address, i) => ({
+          index: indices[offset + i], address,
+        }));
+        return ok({ ...page, deposits }, `${page.deposit_count} deposit addresses (${page.scheme}).`);
+      }
+      // Single-key numbers need registration. Keep walletd's account and count checks.
       if (!acct.registered || !acct.accountNumber) {
         return ok({ ...base, account_number: null, deposits: [] }, "This wallet has no registered account number yet, so it has no deposit addresses to list.");
       }
