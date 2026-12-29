@@ -80,3 +80,30 @@ three cold samples.
   `PqChainTests`, to bound the part section 1 leaves out.
 - The byte-heaviest block (256-input migrations: one proof and 255 key references each)
   as a parsing case.
+
+## 5. Results (added after the run, sections 1–4 unchanged)
+
+CI run on commit `0f51be8`, GitHub `ubuntu-24.04` runner, one core pinned with `taskset -c 0`,
+CPU reported as AMD EPYC 7763. Block: five transactions, 20 proofs, 986,720 B. Three
+processes, 30 warm samples each per block and field code; the table gives the range over the
+three processes.
+
+| Field code | Block | Cold (ms) | Warm p50 (ms) | Warm p95 (ms) | Parse (ms) | Peak RSS added |
+|---|---|---|---|---|---|---|
+| avx2 | valid | 139–140 | 139–140 | 140–142 | 0.08–0.09 | 1.3 MiB |
+| avx2 | last proof rejected | 139–141 | 139 | 140–141 | 0.07–0.09 | 0.6 MiB |
+| sse2 | valid | 1,136–1,174 | 1,137–1,138 | 1,143–1,156 | 0.11–0.16 | 1.3 MiB |
+| sse2 | last proof rejected | 1,135–1,137 | 1,135–1,136 | 1,141–1,153 | 0.10–0.11 | 0.6 MiB |
+| u64 | valid | 2,545–2,556 | 2,549–2,550 | 2,558–2,570 | 0.13 | 1.3 MiB |
+| u64 | last proof rejected | 2,546–2,551 | 2,546–2,549 | 2,552–2,567 | 0.13–0.14 | 0.6 MiB |
+
+Every replay counted 20 full verifications. The late-rejected block costs the same as the
+valid one, so the alteration was caught only at the end. Parsing is under 0.2 ms and memory
+is far inside 64 MiB: the time is all proof verification.
+
+**Against section 3.** `sse2`, the proxy for the reference, needs 1.14–1.16 s at p95 on a
+server core, over the 1.0 s budget before the slower reference core is even measured. Rule 1
+does not hold, so rule 2 applies. Per proof that is about 57 ms on this core, already above
+the spec 8.3 target of 50 ms. On the proxy alone, option (a) gives N = 17 (17 × 57 ms ≈ 0.97 s);
+on the reference core N will be lower and needs the Cortex-A72 run. `avx2` meets the budget
+by a factor of seven.
