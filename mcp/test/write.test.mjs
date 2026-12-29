@@ -26,10 +26,12 @@ async function mock(opts = {}) {
     const err = (message) => res.end(JSON.stringify({ jsonrpc: "2.0", id: j.id, error: { code: -32000, message } }));
     switch (m) {
       case "getStatus": return r({ blockCount: opts.syncing ? 50 : 200, knownBlockCount: 200, minimalFee: 1 });
-      case "getDepositScheme": return r({ scheme: "single-key-index", depositCount: 0, tracking: !!opts.tracking });
+      case "getDepositScheme": return r({ scheme: opts.scheme ?? "single-key-index", depositCount: opts.depositCount ?? 0, tracking: !!opts.tracking });
+      case "listDepositAddresses": return r(opts.list);
+      case "listDepositAddressesPage": return opts.page ? r(opts.page) : err("Deposit registry changed");
       case "getAddress": return r({ address: opts.mainnet ? "disc1own" : "tdisc1own" });
       case "getAddressesCount": return r({ addressesCount: opts.addresses ?? 1 });
-      case "getAccountStatus": return r({ registered: false });
+      case "getAccountStatus": return r({ registered: !!opts.account, accountNumber: opts.account });
       case "validateaddress": return r({ is_valid: /^tdisc1|^\d+(-\w+)+$/.test(j.params.address) });
       case "resolveaccountnumber": return r({ found: true, account_number: "101-1-GOOD-C" });
       case "prepareTransaction": return opts.poor ? err("Insufficient funds") : r({ transactionHash: HASH, transactionHex: "SIGNEDBYTES" });
@@ -73,6 +75,61 @@ async function connect(m, env = {}, answer = true) {
   return { c, asked, call };
 }
 const pay = (amount_xds, address = ADDR, extra = {}) => ({ recipients: [{ address, amount_xds }], ...extra });
+
+test("aggregated deposits page full addresses with or without registration", async (t) => {
+  const list = { addresses: ["tdisc1" + "a".repeat(5038), "tdisc1" + "b".repeat(5038)], indices: [0, 1] };
+  const opts = { scheme: "aggregated-multikey", depositCount: 2, list };
+  const m = await mock(opts);
+  const { c, call } = await connect(m, { XDS_MCP_PERMISSIONS: "read" });
+  t.after(async () => { await c.close(); m.srv.close(); });
+  const first = await call("xds_wallet_deposits", { limit: 1 });
+  assert.equal(first.err, false);
+  assert.equal(first.data.account_number, null);
+  assert.deepEqual(first.data.deposits, [{ index: 0, address: list.addresses[0] }]);
+  opts.account = "101-1-GOOD-C";
+  const last = await call("xds_wallet_deposits", { offset: 1, limit: 3 });
+  assert.equal(last.data.account_number, opts.account);
+  assert.equal(last.data.deposit_count, 2);
+  assert.equal(last.data.offset, 1);
+  assert.deepEqual(last.data.deposits, [{ index: 1, address: list.addresses[1] }]);
+  assert.deepEqual((await call("xds_wallet_deposits", { offset: 2 })).data.deposits, []);
+  opts.depositCount = 0;
+  assert.deepEqual((await call("xds_wallet_deposits")).data.deposits, []);
+  assert.equal(m.count("listDepositAddresses"), 2);
+  assert.equal(m.count("listDepositAddressesPage"), 0);
+});
+
+test("aggregated deposit listing rejects incomplete or stale results and can retry", async (t) => {
+  const opts = { scheme: "aggregated-multikey", depositCount: 1, list: { addresses: [ADDR], indices: [] } };
+  const m = await mock(opts);
+  const { c, call } = await connect(m);
+  t.after(async () => { await c.close(); m.srv.close(); });
+  assert.equal((await call("xds_wallet_deposits")).err, true);
+  opts.list = { addresses: [ADDR, ADDR], indices: [0, 1] };
+  assert.equal((await call("xds_wallet_deposits")).err, true);
+  opts.list = { addresses: [ADDR], indices: [0] };
+  assert.deepEqual((await call("xds_wallet_deposits")).data.deposits, [{ index: 0, address: ADDR }]);
+  opts.tracking = true;
+  assert.match((await call("xds_wallet_deposits")).text, /view-only/);
+  assert.equal(m.count("listDepositAddresses"), 3);
+});
+
+test("single-key deposits require registration and keep walletd's guarded page and indices", async (t) => {
+  const opts = { scheme: "single-key-index", depositCount: 2 };
+  const m = await mock(opts);
+  const { c, call } = await connect(m, { XDS_MCP_PERMISSIONS: "read" });
+  t.after(async () => { await c.close(); m.srv.close(); });
+  const args = { offset: 1, limit: 1 };
+  assert.deepEqual((await call("xds_wallet_deposits", args)).data.deposits, []);
+  assert.equal(m.count("listDepositAddressesPage"), 0);
+  opts.account = "101-1-GOOD-C";
+  assert.equal((await call("xds_wallet_deposits", args)).err, true);
+  opts.page = { accountNumber: opts.account, offset: 1, addresses: ["101-1-GOOD-2-C"], indices: [2] };
+  const page = await call("xds_wallet_deposits", args);
+  assert.deepEqual(page.data.deposits, [{ index: 2, address: opts.page.addresses[0] }]);
+  assert.deepEqual(m.calls.at(-1).params, { ...args, expectedAccountNumber: opts.account, expectedDepositCount: 2 });
+  assert.equal(m.count("listDepositAddresses"), 0);
+});
 
 test("each permission adds only its own tools, and none is the default", async () => {
   const m = await mock();
