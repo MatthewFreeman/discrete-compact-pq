@@ -579,7 +579,8 @@ TEST(WalletLedger, HistoricalRewardMaturityAcrossActivationAndReload) {
         std::stringstream saved;
         single.save(saved);
         std::string v6 = saved.str();
-        ASSERT_EQ(v6.front(), 9);
+        ASSERT_EQ(v6.front(), 10);
+        v6.resize(v6.size() - 4); // v10 trailer: one output, no other pending spenders
         v6.pop_back(); // v9 trailer: one output in this fixture
         v6.front() = 6;
         v6.pop_back(); // one history row in this fixture
