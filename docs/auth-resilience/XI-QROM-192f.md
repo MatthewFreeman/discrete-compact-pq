@@ -32,7 +32,7 @@ to the proof bytes: a mauled valid proof would be transaction malleability.
 
 - **Relation.** One Keccak-f[1600] permutation: 34 input bytes ξ ‖ 06 ‖ 05 with SHAKE256 padding,
   32 public output bytes ρ (spec 8.2). Encoded as 26,112 degree-≤7 constraints over GF(2^192).
-- **Bound context.** 106 bytes, absorbed first: domain `discrete-pq-xi-proof-v1`, LE16 suite id,
+- **Bound context.** 125 bytes, absorbed first: domain `discrete-pq-xi-proof-v1`, LE16 suite id,
   chainId, SHA3-256(pk), LE32 keyRef, digest v3 (`src/crypto_pq/PqXiProof.cpp`,
   `xiProofContext`). Every transcript oracle input starts after μ, which is computed over this
   context and ρ. So oracle inputs for different (pk, ctx) never coincide except by a hash collision.
