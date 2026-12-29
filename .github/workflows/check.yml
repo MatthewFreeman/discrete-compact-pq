@@ -105,6 +105,8 @@ jobs:
           #                         RECOVERY_ONLY never refusing an all-SINGLE spend,
           #                         no xi-proof on a policy input, address v2, and
           #                         the wallet's rescue, pause-window and ledger paths
+          #   PqWalletStateTests    the wallet ledger: spends, pool drops, competing
+          #                         pending spends of one input, history rows
           #
           # DISCRETE_BOOST_PREFER_MODULE: see the PoW KAT job -- Ubuntu's apt Boost
           # advertises a CMake config package whose static libraries mislink.
@@ -120,13 +122,13 @@ jobs:
             --target PqGroupedAuthTests PqValidationTests PqTxBuilderTests PqSenderTests PqDeriveTests \
                      PqChainTests PqDaemonTrustTests PqPaymentProofTests PqDomainsTests \
                      PqSuitesTests PqRescueTests PqXiRecoveryTests XiProofTests PqMinerKeyTests UnitTests \
-                     PqSlhDsaTests PqPolicyTests PqSingleTests \
+                     PqSlhDsaTests PqPolicyTests PqSingleTests PqWalletStateTests \
             -- -j"$(nproc)"
 
           # PqWalletSyncE2E is a filtered run of the UnitTests binary, so it needs
           # no target of its own.
           ctest --test-dir build/security -C Release --output-on-failure \
-            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqSuitesTests|PqRescueTests|PqXiRecoveryTests|XiProofTests|PqMinerKeyTests|PqSlhDsaTests|PqPolicyTests|PqSingleTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
+            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqSuitesTests|PqRescueTests|PqXiRecoveryTests|XiProofTests|PqMinerKeyTests|PqSlhDsaTests|PqPolicyTests|PqSingleTests|PqWalletStateTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
 
       - name: Check the generated xi-proof tables against faest-ref
         run: python3 external/xi_faest/generated/regenerate.py --check
