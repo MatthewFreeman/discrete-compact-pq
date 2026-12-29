@@ -40,7 +40,9 @@
 #include <string>
 #include <vector>
 
+extern "C" {
 #include "xi_proof.h"
+}
 
 #ifdef ERROR
 #undef ERROR  // windows.h; clashes with Logging::ERROR
