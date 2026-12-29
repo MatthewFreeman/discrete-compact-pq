@@ -86,6 +86,12 @@ namespace CryptoNote {
     bool deinit();
 
     bool getLowerBound(uint64_t timestamp, uint64_t startOffset, uint32_t& height);
+    HeaderStatus readHeaders(const HeaderQuery& query, HeaderSnapshot& snapshot) {
+      std::unique_lock<decltype(m_blockchain_lock)> lock(m_blockchain_lock, std::try_to_lock);
+      if (!lock.owns_lock()) return HeaderStatus::Busy;
+      return m_db.readHeaders(query, snapshot);
+    }
+
     std::vector<Crypto::Hash> getBlockIds(uint32_t startHeight, uint32_t maxCount);
 
     void setCheckpoints(Checkpoints&& chk_pts) { m_checkpoints = chk_pts; }
