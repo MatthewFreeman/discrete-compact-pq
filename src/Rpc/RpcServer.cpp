@@ -255,12 +255,14 @@ RpcServer::RpcServer(
 
   // Create HTTP server
   m_httpServer = std::make_unique<CryptoNote::HttpServer>(m_dispatcher, log);
+  m_httpServer->enableDaemonRpcTransport();
   m_httpServer->setRequestHandler(
     std::bind(&RpcServer::processRequest, this, std::placeholders::_1, std::placeholders::_2));
 
   // Create HTTPS server if SSL is enabled
   if (m_config.isEnabledSSL()) {
     m_httpsServer = std::make_unique<CryptoNote::HttpServer>(m_dispatcher, log);
+    m_httpsServer->enableDaemonRpcTransport();
     m_httpsServer->setRequestHandler(
       std::bind(&RpcServer::processRequest, this, std::placeholders::_1, std::placeholders::_2));
   }
