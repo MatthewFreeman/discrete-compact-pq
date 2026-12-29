@@ -64,7 +64,16 @@ void readPod(std::istream& is, T& v) {
 // zero / paymentId zero / coinbase false) and repopulate on the next rescan.
 // v9 appends a trailer with PqWalletOutput::single per output (outputs paid to the
 // wallet's SINGLE policy); older blobs hold none, so the flag defaults to false.
-constexpr uint8_t kPqStateFormatVersion = 9;
+// v10 appends a second trailer with PqWalletOutput::otherPendingSpenders per
+// output (a count, then the txids); older blobs hold none.
+constexpr uint8_t kPqStateFormatVersion = 10;
+
+bool isSpentBy(const PqWalletOutput& o, const Crypto::Hash& txid) {
+  if (!o.spent) return false;
+  if (o.spentTxid == txid) return true;
+  return std::find(o.otherPendingSpenders.begin(), o.otherPendingSpenders.end(), txid) !=
+         o.otherPendingSpenders.end();
+}
 
 CryptoPQ::PqScanKeys scanKeysWithPolicy(const PqWalletKeys& keys) {
   CryptoPQ::PqScanKeys scan = pqScanKeys(keys);
@@ -180,6 +189,18 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
         }
         // Same txid (a pool sighting that just mined): the history row already
         // exists and is upserted below; `debited` must stay untouched.
+        // Every other pending spender of this output is now a double spend.
+        o.otherPendingSpenders.clear();
+        affected = true;
+      } else if (o.spentHeight == UNCONFIRMED_HEIGHT && height == UNCONFIRMED_HEIGHT &&
+                 !isSpentBy(o, txid)) {
+        // A second pending spend of an output that a pending tx already spends.
+        // The wallet can build a retry before the pool shows an earlier spend the
+        // daemon accepted while its answer was lost. Record both spenders, so the
+        // output stays spent until neither is pending, and count the debit so this
+        // tx's history row reads as our outgoing spend, not as an incoming payment.
+        o.otherPendingSpenders.push_back(txid);
+        debited += o.amount;
         affected = true;
       }
     }
@@ -400,6 +421,13 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
       h.timestamp = timestamp;
       affected = true;
     }
+    if (debited > 0) {
+      // This sighting found owned inputs that an earlier one did not (they were
+      // still attributed to another spender then). Rebuild the row from the
+      // ledger so it reads as our spend.
+      reclassifyHistoryRow(h, allOutputsSum);
+      affected = true;
+    }
   } else if (debited > 0 || credited > 0) {
     PqWalletTransaction h;
     h.txid = txid;
@@ -427,6 +455,23 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
   }
 
   return affected;
+}
+
+void WalletLedger::reclassifyHistoryRow(PqWalletTransaction& row, uint64_t allOutputsSum) const {
+  uint64_t credited = 0;
+  uint64_t debited = 0;
+  for (const auto& o : m_outputs) {
+    if (o.txid == row.txid) credited += o.amount;
+    if (isSpentBy(o, row.txid)) debited += o.amount;
+  }
+  row.outgoing = debited > 0;
+  if (row.outgoing) {
+    row.fee = debited >= allOutputsSum ? debited - allOutputsSum : 0;
+    row.netAmount = static_cast<int64_t>(credited) - static_cast<int64_t>(debited);
+  } else {
+    row.fee = 0;
+    row.netAmount = static_cast<int64_t>(credited);
+  }
 }
 
 uint64_t WalletLedger::balance() const {
@@ -619,7 +664,7 @@ std::map<uint32_t, int64_t> WalletLedger::transfersByDeposit(const Crypto::Hash&
     if (o.txid == txid) {
       out[o.depositIndex] += static_cast<int64_t>(o.amount);   // received into this bucket
     }
-    if (o.spent && o.spentTxid == txid) {
+    if (isSpentBy(o, txid)) {
       out[o.depositIndex] -= static_cast<int64_t>(o.amount);   // spent out of this bucket
     }
   }
@@ -661,6 +706,7 @@ void WalletLedger::rollbackToHeight(uint32_t h) {
       o.spent = false;
       o.spentHeight = 0;
       o.spentTxid = Crypto::Hash{};
+      o.otherPendingSpenders.clear();
     }
   }
   // Drop confirmed outputs received at or above the rollback height, rebuilding
@@ -707,12 +753,21 @@ void WalletLedger::removeUnconfirmedTransaction(const Crypto::Hash& txid) {
   // below (== UNCONFIRMED_HEIGHT) skip them. Mirrors the classical
   // TransfersContainer::deleteUnconfirmedTransaction.
 
-  // 1. Un-spend any owned outputs this tx spent while it was unconfirmed.
+  // 1. Un-spend any owned outputs this tx spent while it was unconfirmed, unless
+  //    another pending tx spends them too: then that tx becomes the spender and
+  //    the output stays spent.
   for (auto& o : m_outputs) {
+    auto& others = o.otherPendingSpenders;
+    others.erase(std::remove(others.begin(), others.end(), txid), others.end());
     if (o.spent && o.spentHeight == UNCONFIRMED_HEIGHT && o.spentTxid == txid) {
-      o.spent = false;
-      o.spentHeight = 0;
-      o.spentTxid = Crypto::Hash{};
+      if (!others.empty()) {
+        o.spentTxid = others.front();
+        others.erase(others.begin());
+      } else {
+        o.spent = false;
+        o.spentHeight = 0;
+        o.spentTxid = Crypto::Hash{};
+      }
     }
   }
 
@@ -785,6 +840,14 @@ void WalletLedger::save(std::ostream& os) const {
     uint8_t single = o.single ? 1 : 0;
     writePod(os, single);
   }
+  // v10: the other pending spenders of each output, in output order.
+  for (const auto& o : m_outputs) {
+    uint32_t n = static_cast<uint32_t>(o.otherPendingSpenders.size());
+    writePod(os, n);
+    for (const auto& t : o.otherPendingSpenders) {
+      os.write(reinterpret_cast<const char*>(t.data), 32);
+    }
+  }
 }
 
 void WalletLedger::clearScanCache() {
@@ -802,11 +865,11 @@ void WalletLedger::load(std::istream& is) {
   readPod(is, version);
   // Accept v2 (no depositIndex), v3 (no history), v4 (no spentTxid), v5 (no history
   // paymentId), v6 (no history coinbase flag), v7 (T=0 recorded as deposit bucket 0)
-  // and the current v8. Missing fields default (depositIndex = PQ_PRIMARY_DEPOSIT,
+  // v8, v9 (no other pending spenders) and the current v10. Missing fields default (depositIndex = PQ_PRIMARY_DEPOSIT,
   // empty history, spentTxid / paymentId = zero, coinbase = false) and repopulate on
   // rescan. Anything older/unknown -> start empty.
   if (!is || (version != 2 && version != 3 && version != 4 && version != 5 &&
-              version != 6 && version != 7 && version != 8 &&
+              version != 6 && version != 7 && version != 8 && version != 9 &&
               version != kPqStateFormatVersion)) {
     m_outputs.clear();
     m_byNullifier.clear();
@@ -882,6 +945,23 @@ void WalletLedger::load(std::istream& is) {
       uint8_t single = 0;
       readPod(is, single);
       o.single = single != 0;
+    }
+  }
+  // v10 trailer: other pending spenders in output order. A spender list is only
+  // meaningful while the output is spent by a pending tx; a count past any
+  // plausible pool size means a corrupt blob.
+  if (version >= 10 && is) {
+    for (auto& o : m_outputs) {
+      uint32_t n = 0;
+      readPod(is, n);
+      if (!is || n > 4096) {
+        is.setstate(std::ios::failbit);
+        break;
+      }
+      o.otherPendingSpenders.resize(n);
+      for (auto& t : o.otherPendingSpenders) {
+        is.read(reinterpret_cast<char*>(t.data), 32);
+      }
     }
   }
   if (!is) {

@@ -126,6 +126,9 @@ void WalletLedgerConsumer::rebuildKnownPoolTxIds() {
         output.spentHeight == WalletLedger::UNCONFIRMED_HEIGHT &&
         output.spentTxid != Crypto::Hash{}) {
       m_poolTxs.insert(output.spentTxid);
+      for (const auto& other : output.otherPendingSpenders) {
+        m_poolTxs.insert(other);
+      }
     }
   }
 }

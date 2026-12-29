@@ -1186,6 +1186,124 @@ TEST(WalletLedger, HistorySurvivesSaveLoad) {
     EXPECT_EQ(h.timestamp, 444u);
 }
 
+// A migration X reached the daemon's pool but its relay answer was lost, so the
+// wallet built a retry Y from the same input before the pool showed X. Y is then
+// rejected as a double spend. Rolling Y back must not un-spend the input X still
+// spends, and X must read as our own spend, not as an incoming payment.
+TEST(WalletLedger, RetryBeforePoolImportKeepsTheEarlierSpend) {
+    PqWalletKeys me   = derivePqWalletKeys(spendSecret(9, 1));
+    PqWalletKeys them = derivePqWalletKeys(spendSecret(7, 3));
+
+    WalletLedger st(me);
+    Funded recv = payTo(them, me, 1000000, 8000, 0xE1);
+    ASSERT_TRUE(st.processTransaction(recv.tx, recv.txid, 100));
+    std::vector<PqSpendInput> ins = st.spendableInputs();
+    ASSERT_EQ(ins.size(), 1u);
+
+    Transaction x = buildPqTransaction(ins, {PqSendOutput{me.viewPub, me.spendPub, 7994}},
+                                       me.spendPub, me.spendSk);
+    Transaction y = buildPqTransaction(ins, {PqSendOutput{me.viewPub, me.spendPub, 7994}},
+                                       me.spendPub, me.spendSk);
+    const Crypto::Hash idX = getObjectHash(x);
+    const Crypto::Hash idY = getObjectHash(y);
+    ASSERT_NE(idX, idY);
+
+    // Y is reserved locally, then the pool delivers X.
+    ASSERT_TRUE(st.processTransaction(y, idY, WalletLedger::UNCONFIRMED_HEIGHT));
+    ASSERT_TRUE(st.processTransaction(x, idX, WalletLedger::UNCONFIRMED_HEIGHT));
+    const auto* hx = st.historyByTxid(idX);
+    ASSERT_NE(hx, nullptr);
+    EXPECT_TRUE(hx->outgoing);
+    EXPECT_EQ(hx->fee, 6u);
+    EXPECT_EQ(hx->netAmount, -6);
+    EXPECT_TRUE(st.spendableInputs().empty());
+
+    // The state survives a save and load with both spends still pending.
+    std::stringstream ss;
+    st.save(ss);
+    WalletLedger restored(me);
+    restored.load(ss);
+    ASSERT_EQ(restored.ownedCount(), st.ownedCount());
+
+    for (WalletLedger* l : {&st, &restored}) {
+        // The daemon rejects Y. Only X's pending output remains; the input stays spent.
+        l->removeUnconfirmedTransaction(idY);
+        EXPECT_EQ(l->balance(), 7994u);
+        EXPECT_EQ(l->pendingBalance(), 7994u);
+        EXPECT_TRUE(l->spendableInputs().empty());
+        EXPECT_EQ(l->historyByTxid(idY), nullptr);
+        const auto rows = l->transfersByDeposit(idX);
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows.begin()->second, -6);
+
+        // X confirms: the balance and the history row stay right.
+        ASSERT_TRUE(l->processTransaction(x, idX, 101));
+        EXPECT_EQ(l->balance(), 7994u);
+        EXPECT_EQ(l->pendingBalance(), 0u);
+        const auto* row = l->historyByTxid(idX);
+        ASSERT_NE(row, nullptr);
+        EXPECT_TRUE(row->outgoing);
+        EXPECT_EQ(row->fee, 6u);
+        EXPECT_EQ(row->netAmount, -6);
+    }
+}
+
+// The other order: X is dropped while the retry Y is still pending. Y keeps the
+// input spent, and only Y's own rollback releases it.
+TEST(WalletLedger, EitherPendingSpendHoldsTheInput) {
+    PqWalletKeys me   = derivePqWalletKeys(spendSecret(9, 1));
+    PqWalletKeys them = derivePqWalletKeys(spendSecret(7, 3));
+
+    WalletLedger st(me);
+    Funded recv = payTo(them, me, 1000000, 8000, 0xE2);
+    ASSERT_TRUE(st.processTransaction(recv.tx, recv.txid, 100));
+    std::vector<PqSpendInput> ins = st.spendableInputs();
+    Transaction x = buildPqTransaction(ins, {PqSendOutput{me.viewPub, me.spendPub, 7994}},
+                                       me.spendPub, me.spendSk);
+    Transaction y = buildPqTransaction(ins, {PqSendOutput{me.viewPub, me.spendPub, 7994}},
+                                       me.spendPub, me.spendSk);
+    const Crypto::Hash idX = getObjectHash(x);
+    const Crypto::Hash idY = getObjectHash(y);
+    ASSERT_TRUE(st.processTransaction(x, idX, WalletLedger::UNCONFIRMED_HEIGHT));
+    ASSERT_TRUE(st.processTransaction(y, idY, WalletLedger::UNCONFIRMED_HEIGHT));
+
+    st.removeUnconfirmedTransaction(idX);
+    EXPECT_TRUE(st.spendableInputs().empty());
+    EXPECT_EQ(st.balance(), 7994u);
+    st.removeUnconfirmedTransaction(idY);
+    EXPECT_EQ(st.balance(), 8000u);
+    EXPECT_EQ(st.spendableInputs().size(), 1u);
+}
+
+// A wallet that already recorded X as an incoming payment (as builds before the
+// fix did) gets the row corrected once X confirms, without a rescan.
+TEST(WalletLedger, ConfirmationCorrectsAPoolRowSeenAsIncoming) {
+    PqWalletKeys me   = derivePqWalletKeys(spendSecret(9, 1));
+    PqWalletKeys them = derivePqWalletKeys(spendSecret(7, 3));
+
+    WalletLedger funded(me);
+    Funded recv = payTo(them, me, 1000000, 8000, 0xE3);
+    ASSERT_TRUE(funded.processTransaction(recv.tx, recv.txid, 100));
+    std::vector<PqSpendInput> ins = funded.spendableInputs();
+    Transaction x = buildPqTransaction(ins, {PqSendOutput{me.viewPub, me.spendPub, 7994}},
+                                       me.spendPub, me.spendSk);
+    const Crypto::Hash idX = getObjectHash(x);
+
+    // X is seen in the pool while the wallet does not count its input as ours.
+    WalletLedger st(me);
+    ASSERT_TRUE(st.processTransaction(x, idX, WalletLedger::UNCONFIRMED_HEIGHT));
+    ASSERT_FALSE(st.historyByTxid(idX)->outgoing);
+    ASSERT_TRUE(st.processTransaction(recv.tx, recv.txid, 100));
+
+    ASSERT_TRUE(st.processTransaction(x, idX, 101));
+    EXPECT_EQ(st.balance(), 7994u);
+    const auto* row = st.historyByTxid(idX);
+    ASSERT_NE(row, nullptr);
+    EXPECT_TRUE(row->outgoing);
+    EXPECT_EQ(row->fee, 6u);
+    EXPECT_EQ(row->netAmount, -6);
+}
+
 TEST(WalletLedger, LoadGarbageYieldsEmpty) {
     PqWalletKeys me = derivePqWalletKeys(spendSecret(9, 1));
     WalletLedger st(me);

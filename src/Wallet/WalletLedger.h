@@ -76,6 +76,11 @@ struct PqWalletOutput {
   bool          spent = false;
   uint32_t      spentHeight = 0;  // height the spend was seen at (when spent)
   Crypto::Hash  spentTxid{};      // the tx that spent it (to undo a dropped/reorged spend)
+  // Other unconfirmed transactions that spend this same output, besides
+  // spentTxid. This happens when a retry is built before the pool shows an
+  // earlier spend the daemon already accepted (its relay answer was lost). The
+  // output stays spent while any of them is still pending; at most one confirms.
+  std::vector<Crypto::Hash> otherPendingSpenders;
   // Which deposit this output was attributed to. PQ_PRIMARY_DEPOSIT = the
   // wallet's own primary address. For AggregatedMultikey it is the deposit
   // spend-key index (0-based; deposit 0 has its own spend key, distinct from
@@ -225,6 +230,9 @@ private:
   void ensureDepositKeys(uint32_t count);
 
   bool isSpendable(const PqWalletOutput& output) const;
+  // Recompute a history row's direction, fee and net from the owned outputs it
+  // created and spent. `allOutputsSum` is the total of the tx's PQ outputs.
+  void reclassifyHistoryRow(PqWalletTransaction& row, uint64_t allOutputsSum) const;
   const Currency* m_currency = nullptr;
 
   CryptoPQ::PqScanKeys   m_scanKeys;   // carries the SINGLE policyHash when the seed is known
