@@ -720,6 +720,9 @@ void NodeRpcProxy::getHistoryTransactions(std::vector<Crypto::Hash> ids, History
         } else {
           client = std::make_unique<HttpClient>(*m_dispatcher, m_nodeHost, m_nodePort);
         }
+        // A batch spans several stream-buffer writes. Avoid a delayed ACK
+        // between the first write and the rest of the same HTTP request.
+        client->enableNoDelay();
         client->setRequestTimeout(std::chrono::seconds(5));
       }
       COMMAND_RPC_GET_TRANSACTIONS::request req{};
