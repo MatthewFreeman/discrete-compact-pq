@@ -409,6 +409,9 @@ private:
   // save), and restore them from m_pqState into a live consumer (after load).
   void buildPqStateBlob(bool includeSentPayments = true);
   void restorePqStateBlob();
+  // One bounded pass on load; failed lookups preserve the cache and retry on
+  // the next open. No block replay or periodic repair requests are scheduled.
+  void repairPqConfirmedHistory();
   // Push the current deposit scheme + count into the live WalletLedger so its
   // scanner attributes incoming deposits. Safe no-op without a PQ consumer.
   void syncPqDepositConfigToState();

@@ -23,6 +23,9 @@
 #include <istream>
 #include <limits>
 #include <ostream>
+#include <set>
+
+#include "CryptoNoteCore/CryptoNoteTools.h"
 #include <stdexcept>
 
 #include "CryptoNoteConfig.h"
@@ -138,6 +141,17 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
   // PQ outputs only ever appear in v2 (PQ-family) transactions.
   if (tx.version < TRANSACTION_VERSION_1) {
     return false;
+  }
+
+  // A delayed pool observation cannot credit a conflicting spend after
+  // another transaction already confirmed the same owned input.
+  for (const auto& input : tx.inputs) {
+    if (input.type() != typeid(PqInput)) continue;
+    const auto found = m_byNullifier.find(pqNullifier(boost::get<PqInput>(input)));
+    if (found == m_byNullifier.end()) continue;
+    const auto& output = m_outputs[found->second];
+    if (output.spent && output.spentHeight != UNCONFIRMED_HEIGHT &&
+        output.spentTxid != Crypto::Hash{} && output.spentTxid != txid) return false;
   }
 
   bool affected = false;
@@ -421,11 +435,13 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
       h.timestamp = timestamp;
       affected = true;
     }
-    if (debited > 0) {
-      // This sighting found owned inputs that an earlier one did not (they were
-      // still attributed to another spender then). Rebuild the row from the
-      // ledger so it reads as our spend.
-      reclassifyHistoryRow(h, allOutputsSum);
+    // Rebuild even when the same spender already owns the reservation: an
+    // older cache may retain an incoming classification after pool admission.
+    const bool wasOutgoing = h.outgoing;
+    const uint64_t oldFee = h.fee;
+    const int64_t oldNet = h.netAmount;
+    reclassifyHistoryRow(h, allOutputsSum);
+    if (h.outgoing != wasOutgoing || h.fee != oldFee || h.netAmount != oldNet) {
       affected = true;
     }
   } else if (debited > 0 || credited > 0) {
@@ -464,6 +480,9 @@ void WalletLedger::reclassifyHistoryRow(PqWalletTransaction& row, uint64_t allOu
     if (o.txid == row.txid) credited += o.amount;
     if (isSpentBy(o, row.txid)) debited += o.amount;
   }
+  // v4 caches retain outgoing history but have no spender ids. Without
+  // an attributable input we cannot reconstruct that debit or its fee.
+  if (debited == 0 && row.outgoing) return;
   row.outgoing = debited > 0;
   if (row.outgoing) {
     row.fee = debited >= allOutputsSum ? debited - allOutputsSum : 0;
@@ -472,6 +491,68 @@ void WalletLedger::reclassifyHistoryRow(PqWalletTransaction& row, uint64_t allOu
     row.fee = 0;
     row.netAmount = static_cast<int64_t>(credited);
   }
+}
+
+std::vector<Crypto::Hash> WalletLedger::confirmedHistoryRepairCandidates() const {
+  std::set<size_t> indices;
+  for (const auto& output : m_outputs) {
+    if (!output.spent || output.spentHeight == UNCONFIRMED_HEIGHT ||
+        output.spentTxid == Crypto::Hash{}) continue;
+    const auto found = m_historyByTxid.find(output.spentTxid);
+    if (found == m_historyByTxid.end()) continue;
+    const auto& row = m_history[found->second];
+    if (!row.outgoing && !row.coinbase && row.height == output.spentHeight)
+      indices.insert(found->second);
+  }
+  std::vector<Crypto::Hash> ids;
+  for (const auto index : indices) ids.push_back(m_history[index].txid);
+  return ids;
+}
+
+bool WalletLedger::repairConfirmedHistory(const Transaction& tx) {
+  const auto txid = getObjectHash(tx);
+  const auto found = m_historyByTxid.find(txid);
+  if (found == m_historyByTxid.end()) return false;
+  auto& row = m_history[found->second];
+  if (row.outgoing || row.coinbase || row.height == UNCONFIRMED_HEIGHT) return false;
+
+  // A partial debit would invent a fee. Require every actual input to match a
+  // distinct, confirmed cached output spent by this same transaction.
+  std::set<size_t> inputs;
+  uint64_t debited = 0, credited = 0, allOutputsSum = 0;
+  const auto add = [](uint64_t& sum, uint64_t amount) {
+    if (amount > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - sum) return false;
+    sum += amount;
+    return true;
+  };
+  for (const auto& input : tx.inputs) {
+    if (input.type() != typeid(PqInput)) return false;
+    const auto& pq = boost::get<PqInput>(input);
+    const auto owned = m_byNullifier.find(pqNullifier(pq));
+    if (owned == m_byNullifier.end() || !inputs.insert(owned->second).second) return false;
+    const auto& output = m_outputs[owned->second];
+    if (!output.spent || output.spentTxid != txid || output.spentHeight != row.height ||
+        output.txid != pq.prevTxid || output.outputIndex != pq.prevOutIndex ||
+        !add(debited, output.amount)) return false;
+  }
+  if (inputs.empty()) return false;
+  for (const auto& output : tx.outputs) {
+    if (output.target.type() != typeid(PqOutput)) return false;
+    const auto& pq = boost::get<PqOutput>(output.target);
+    if (pq.kemCt.size() != PQ_KEM_CIPHERTEXT_SIZE || pq.encPayload.size() != PQ_ENC_PAYLOAD_SIZE ||
+        !add(allOutputsSum, output.amount)) return false;
+  }
+  for (size_t i = 0; i < m_outputs.size(); ++i) {
+    const auto& output = m_outputs[i];
+    if (isSpentBy(output, txid) && inputs.count(i) == 0) return false;
+    if (output.txid != txid) continue;
+    if (output.height != row.height || output.outputIndex >= tx.outputs.size() ||
+        output.amount != tx.outputs[output.outputIndex].amount || !add(credited, output.amount)) return false;
+  }
+  if (allOutputsSum > debited || row.fee != 0 || row.netAmount < 0 ||
+      credited != static_cast<uint64_t>(row.netAmount)) return false;
+  reclassifyHistoryRow(row, allOutputsSum);
+  return true;
 }
 
 uint64_t WalletLedger::balance() const {

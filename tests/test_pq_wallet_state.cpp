@@ -1506,3 +1506,328 @@ TEST(WalletLedger, DeclaredV2NeverUsesHistoricalFallbackInAnyDispatchPath) {
         EXPECT_TRUE(strict.outputs().empty());
     }
 }
+
+
+TEST(WalletLedger, ConflictingPendingSpendKeepsOneDepositReservationAndHistory) {
+  for (const auto scheme : {PqDepositScheme::SingleKeyIndex, PqDepositScheme::AggregatedMultikey}) {
+    for (const bool rollbackFirst : {false, true}) {
+      SCOPED_TRACE(static_cast<int>(scheme));
+      SCOPED_TRACE(rollbackFirst);
+      const auto me = derivePqWalletKeys(spendSecret(9, 1));
+      const auto payer = derivePqWalletKeys(spendSecret(7, 3));
+      const uint32_t a = scheme == PqDepositScheme::SingleKeyIndex ? 1 : 0;
+      const uint32_t b = a + 1;
+      auto aKeys = std::make_pair(me.spendPub, me.spendSk);
+      auto bKeys = aKeys;
+      if (scheme == PqDepositScheme::AggregatedMultikey) {
+        aKeys = CryptoPQ::deriveDepositSpendKeys(me.seedMaster, a);
+        bKeys = CryptoPQ::deriveDepositSpendKeys(me.seedMaster, b);
+      }
+      WalletLedger ledger(me);
+      ledger.setDepositConfig(scheme, 2);
+      const uint64_t routeA = scheme == PqDepositScheme::SingleKeyIndex ? a : 0;
+      const uint64_t routeB = scheme == PqDepositScheme::SingleKeyIndex ? b : 0;
+      auto fundingA = payToPub(payer, me.viewPub, aKeys.first, 8001, 8000, 0x91, routeA);
+      auto fundingB = payToPub(payer, me.viewPub, bKeys.first, 9001, 9000, 0x92, routeB);
+      auto primary = payTo(payer, me, 1001, 1000, 0x93);
+      ASSERT_TRUE(ledger.processTransaction(fundingA.tx, fundingA.txid, 100));
+      ASSERT_TRUE(ledger.processTransaction(fundingB.tx, fundingB.txid, 100));
+      ASSERT_TRUE(ledger.processTransaction(primary.tx, primary.txid, 100));
+      std::vector<PqSpendInput> inputs;
+      for (const auto& input : ledger.spendableInputs()) {
+        if (input.depositIndex == a) inputs.push_back(input);
+      }
+      ASSERT_EQ(inputs.size(), 1u);
+      PqSendOutput self{me.viewPub, aKeys.first, 7994};
+      self.subaddrIndexT = routeA;
+      auto original = buildPqTransaction(inputs, {self}, aKeys.first, aKeys.second);
+      auto retry = buildPqTransaction(inputs, {self}, aKeys.first, aKeys.second);
+      const auto originalId = getObjectHash(original);
+      const auto retryId = getObjectHash(retry);
+      ASSERT_NE(originalId, retryId);
+      ASSERT_TRUE(ledger.processTransaction(retry, retryId, WalletLedger::UNCONFIRMED_HEIGHT));
+      if (rollbackFirst) ledger.removeUnconfirmedTransaction(retryId);
+      ASSERT_TRUE(ledger.processTransaction(original, originalId, WalletLedger::UNCONFIRMED_HEIGHT));
+      // Keep both pending identities until the rejected retry is removed.
+      ledger.removeUnconfirmedTransaction(retryId);
+      ledger.removeUnconfirmedTransaction(retryId);
+      EXPECT_EQ(ledger.balance(), 17994u);
+      EXPECT_EQ(ledger.depositSpendableBalance(a), 0u);
+      ASSERT_NE(ledger.historyByTxid(originalId), nullptr);
+      EXPECT_TRUE(ledger.historyByTxid(originalId)->outgoing);
+      EXPECT_EQ(ledger.historyByTxid(originalId)->netAmount, -6);
+      EXPECT_EQ(ledger.historyByTxid(originalId)->fee, 6u);
+      EXPECT_FALSE(ledger.processTransaction(original, originalId, WalletLedger::UNCONFIRMED_HEIGHT));
+      std::stringstream pending;
+      ledger.save(pending);
+      WalletLedger reopened(me);
+      reopened.load(pending);
+      reopened.setDepositConfig(scheme, 2);
+      reopened.removeUnconfirmedTransaction(retryId);
+      EXPECT_EQ(reopened.balance(), 17994u);
+      ASSERT_TRUE(reopened.processTransaction(original, originalId, 110, 1234));
+      reopened.setLastScannedHeight(110);
+      EXPECT_EQ(reopened.depositSpendableBalance(a), 7994u);
+      EXPECT_EQ(reopened.depositBalance(b), 9000u);
+      ASSERT_NE(reopened.historyByTxid(originalId), nullptr);
+      EXPECT_TRUE(reopened.historyByTxid(originalId)->outgoing);
+      EXPECT_EQ(reopened.historyByTxid(originalId)->netAmount, -6);
+      EXPECT_EQ(reopened.historyByTxid(originalId)->fee, 6u);
+      reopened.removeUnconfirmedTransaction(originalId);
+      EXPECT_EQ(reopened.balance(), 17994u);
+      reopened.rollbackToHeight(110);
+      EXPECT_EQ(reopened.depositBalance(a), 8000u);
+      EXPECT_EQ(reopened.depositBalance(b), 9000u);
+    }
+  }
+}
+
+TEST(WalletLedger, RejectedRetryReleasesOnlyItsUnusedInputs) {
+  const auto me = derivePqWalletKeys(spendSecret(9, 1));
+  const auto payer = derivePqWalletKeys(spendSecret(7, 3));
+  WalletLedger ledger(me);
+  auto first = payTo(payer, me, 10001, 10000, 0x94);
+  auto second = payTo(payer, me, 20001, 20000, 0x95);
+  ASSERT_TRUE(ledger.processTransaction(first.tx, first.txid, 100));
+  ASSERT_TRUE(ledger.processTransaction(second.tx, second.txid, 100));
+  const auto inputs = ledger.spendableInputs();
+  ASSERT_EQ(inputs.size(), 2u);
+  auto retry = buildPqTransaction(inputs, {PqSendOutput{me.viewPub, me.spendPub, 29994}}, me.spendPub, me.spendSk);
+  auto original = buildPqTransaction({inputs[0]}, {PqSendOutput{me.viewPub, me.spendPub, 9994}}, me.spendPub, me.spendSk);
+  const auto retryId = getObjectHash(retry), originalId = getObjectHash(original);
+  ASSERT_TRUE(ledger.processTransaction(retry, retryId, WalletLedger::UNCONFIRMED_HEIGHT));
+  ASSERT_TRUE(ledger.processTransaction(original, originalId, WalletLedger::UNCONFIRMED_HEIGHT));
+  ledger.removeUnconfirmedTransaction(retryId);
+  EXPECT_EQ(ledger.balance(), 29994u);
+  ledger.removeUnconfirmedTransaction(originalId);
+  EXPECT_EQ(ledger.balance(), 30000u);
+  EXPECT_EQ(ledger.spendableBalance(), 30000u);
+}
+
+TEST(WalletLedger, ConfirmationRepairsPersistedIncomingClassificationWithoutRescan) {
+  const auto me = derivePqWalletKeys(spendSecret(9, 1));
+  const auto payer = derivePqWalletKeys(spendSecret(7, 3));
+  WalletLedger ledger(me);
+  auto funding = payTo(payer, me, 8001, 8000, 0x96);
+  ASSERT_TRUE(ledger.processTransaction(funding.tx, funding.txid, 100));
+  auto original = buildPqTransaction(ledger.spendableInputs(), {PqSendOutput{me.viewPub, me.spendPub, 7994}}, me.spendPub, me.spendSk);
+  const auto originalId = getObjectHash(original);
+  ASSERT_TRUE(ledger.processTransaction(original, originalId, WalletLedger::UNCONFIRMED_HEIGHT));
+  // Seed the exact historical cache row produced by response-loss/retry races.
+  // The ledger itself is non-const; only its public view is read-only.
+  auto& oldRow = const_cast<PqWalletTransaction&>(*ledger.historyByTxid(originalId));
+  oldRow.outgoing = false;
+  oldRow.netAmount = 7994;
+  oldRow.fee = 0;
+  std::stringstream cache;
+  ledger.save(cache);
+  WalletLedger reopened(me);
+  reopened.load(cache);
+  ASSERT_TRUE(reopened.processTransaction(original, originalId, 110, 1234));
+  ASSERT_NE(reopened.historyByTxid(originalId), nullptr);
+  EXPECT_TRUE(reopened.historyByTxid(originalId)->outgoing);
+  EXPECT_EQ(reopened.historyByTxid(originalId)->netAmount, -6);
+  EXPECT_EQ(reopened.historyByTxid(originalId)->fee, 6u);
+  EXPECT_EQ(reopened.historyByTxid(originalId)->height, 110u);
+  EXPECT_EQ(reopened.historyByTxid(originalId)->timestamp, 1234u);
+  EXPECT_FALSE(reopened.processTransaction(original, originalId, 110, 1234));
+  std::stringstream confirmed;
+  reopened.save(confirmed);
+  WalletLedger again(me);
+  again.load(confirmed);
+  ASSERT_NE(again.historyByTxid(originalId), nullptr);
+  EXPECT_EQ(again.historyByTxid(originalId)->netAmount, -6);
+  EXPECT_EQ(again.historyByTxid(originalId)->fee, 6u);
+}
+
+TEST(WalletLedger, ConfirmedSpendRejectsStaleConflictingPoolCredit) {
+  const auto me = derivePqWalletKeys(spendSecret(9, 1));
+  const auto payer = derivePqWalletKeys(spendSecret(7, 3));
+  WalletLedger ledger(me);
+  auto funding = payTo(payer, me, 8001, 8000, 0x97);
+  ASSERT_TRUE(ledger.processTransaction(funding.tx, funding.txid, 100));
+  auto inputs = ledger.spendableInputs();
+  auto original = buildPqTransaction(inputs, {PqSendOutput{me.viewPub, me.spendPub, 7994}}, me.spendPub, me.spendSk);
+  auto stale = buildPqTransaction(inputs, {PqSendOutput{me.viewPub, me.spendPub, 7993}}, me.spendPub, me.spendSk);
+  const auto originalId = getObjectHash(original), staleId = getObjectHash(stale);
+  ASSERT_TRUE(ledger.processTransaction(original, originalId, 110));
+  EXPECT_FALSE(ledger.processTransaction(stale, staleId, WalletLedger::UNCONFIRMED_HEIGHT));
+  ledger.removeUnconfirmedTransaction(staleId);
+  EXPECT_EQ(ledger.balance(), 7994u);
+  EXPECT_EQ(ledger.historyByTxid(staleId), nullptr);
+}
+
+
+TEST(WalletLedger, HistoricalV4OutgoingHistorySurvivesRepeatedSightings) {
+  for (const uint32_t height : {110u, WalletLedger::UNCONFIRMED_HEIGHT}) {
+    SCOPED_TRACE(height);
+    const auto me = derivePqWalletKeys(spendSecret(9, 1));
+    const auto payer = derivePqWalletKeys(spendSecret(7, 3));
+    WalletLedger ledger(me);
+    auto funding = payTo(payer, me, 8001, 8000, 0xa1);
+    ASSERT_TRUE(ledger.processTransaction(funding.tx, funding.txid, 100));
+    auto spend = buildPqTransaction(ledger.spendableInputs(), {PqSendOutput{me.viewPub, me.spendPub, 7994}}, me.spendPub, me.spendSk);
+    auto txid = getObjectHash(spend);
+    ASSERT_TRUE(ledger.processTransaction(spend, txid, 110, 1234));
+    std::stringstream v4;
+    const auto pod = [&](const auto& value) { v4.write(reinterpret_cast<const char*>(&value), sizeof(value)); };
+    pod(uint8_t(4));
+    pod(uint32_t(110));
+    pod(uint64_t(ledger.outputs().size()));
+    for (const auto& output : ledger.outputs()) {
+      v4.write(reinterpret_cast<const char*>(output.txid.data), 32);
+      pod(output.outputIndex); pod(output.amount);
+      v4.write(reinterpret_cast<const char*>(output.rho.data()), 32);
+      v4.write(reinterpret_cast<const char*>(output.nullifier.data), 32);
+      pod(output.height); pod(output.unlockHeight); pod(uint8_t(output.spent));
+      pod(output.spentHeight); pod(output.depositIndex);
+    }
+    pod(uint64_t(ledger.history().size()));
+    for (const auto& row : ledger.history()) {
+      v4.write(reinterpret_cast<const char*>(row.txid.data), 32);
+      pod(row.height); pod(row.timestamp); pod(row.netAmount); pod(row.fee); pod(uint8_t(row.outgoing));
+    }
+    WalletLedger reopened(me);
+    reopened.load(v4);
+    ASSERT_EQ(reopened.balance(), 7994u);
+    ASSERT_TRUE(reopened.historyByTxid(txid)->outgoing);
+    ASSERT_EQ(reopened.historyByTxid(txid)->netAmount, -6);
+    ASSERT_EQ(reopened.historyByTxid(txid)->fee, 6u);
+    EXPECT_TRUE(reopened.confirmedHistoryRepairCandidates().empty());
+    EXPECT_FALSE(reopened.repairConfirmedHistory(spend));
+    EXPECT_FALSE(reopened.processTransaction(spend, txid, height, 1234));
+    EXPECT_TRUE(reopened.historyByTxid(txid)->outgoing);
+    EXPECT_EQ(reopened.historyByTxid(txid)->netAmount, -6);
+    EXPECT_EQ(reopened.historyByTxid(txid)->fee, 6u);
+    EXPECT_EQ(reopened.balance(), 7994u);
+  }
+}
+
+
+TEST(WalletLedger, ConfirmedCacheRepairChangesOnlyHistoryForBothDepositSchemes) {
+  for (const auto scheme : {PqDepositScheme::SingleKeyIndex, PqDepositScheme::AggregatedMultikey}) {
+    SCOPED_TRACE(static_cast<int>(scheme));
+    const auto me = derivePqWalletKeys(spendSecret(9, 1));
+    const auto payer = derivePqWalletKeys(spendSecret(7, 3));
+    const uint32_t a = scheme == PqDepositScheme::SingleKeyIndex ? 1 : 0;
+    const uint32_t b = a + 1;
+    auto aKeys = std::make_pair(me.spendPub, me.spendSk), bKeys = aKeys;
+    if (scheme == PqDepositScheme::AggregatedMultikey) {
+      aKeys = CryptoPQ::deriveDepositSpendKeys(me.seedMaster, a);
+      bKeys = CryptoPQ::deriveDepositSpendKeys(me.seedMaster, b);
+    }
+    const uint64_t routeA = scheme == PqDepositScheme::SingleKeyIndex ? a : 0;
+    const uint64_t routeB = scheme == PqDepositScheme::SingleKeyIndex ? b : 0;
+    WalletLedger ledger(me);
+    EXPECT_TRUE(ledger.confirmedHistoryRepairCandidates().empty());
+    ledger.setDepositConfig(scheme, 2);
+    auto fundingA = payToPub(payer, me.viewPub, aKeys.first, 8001, 8000, 0xb1, routeA);
+    auto fundingB = payToPub(payer, me.viewPub, bKeys.first, 9001, 9000, 0xb2, routeB);
+    ASSERT_TRUE(ledger.processTransaction(fundingA.tx, fundingA.txid, 100));
+    ASSERT_TRUE(ledger.processTransaction(fundingB.tx, fundingB.txid, 100));
+    std::vector<PqSpendInput> inputs;
+    for (const auto& input : ledger.spendableInputs())
+      if (input.depositIndex == a) inputs.push_back(input);
+    PqSendOutput change{me.viewPub, aKeys.first, 6994};
+    change.subaddrIndexT = routeA;
+    // The external output prevents inferring a fee from our cached change alone.
+    auto spend = buildPqTransaction(inputs, {change, PqSendOutput{payer.viewPub, payer.spendPub, 1000}}, aKeys.first, aKeys.second);
+    const auto txid = getObjectHash(spend);
+    ASSERT_TRUE(ledger.processTransaction(spend, txid, 110, 1234));
+    ledger.setLastScannedHeight(125);
+    std::stringstream expected;
+    ledger.save(expected);
+    auto& row = const_cast<PqWalletTransaction&>(*ledger.historyByTxid(txid));
+    row.outgoing = false; row.netAmount = 6994; row.fee = 0;
+    std::stringstream damaged;
+    ledger.save(damaged);
+    WalletLedger reopened(me);
+    reopened.load(damaged);
+    reopened.setDepositConfig(scheme, 2);
+    ASSERT_EQ(reopened.confirmedHistoryRepairCandidates(), std::vector<Crypto::Hash>{txid});
+    ASSERT_TRUE(reopened.repairConfirmedHistory(spend));
+    EXPECT_TRUE(reopened.confirmedHistoryRepairCandidates().empty());
+    EXPECT_FALSE(reopened.repairConfirmedHistory(spend));
+    EXPECT_EQ(reopened.historyByTxid(txid)->netAmount, -1006);
+    EXPECT_EQ(reopened.historyByTxid(txid)->fee, 6u);
+    EXPECT_EQ(reopened.depositBalance(a), 6994u);
+    EXPECT_EQ(reopened.depositBalance(b), 9000u);
+    EXPECT_EQ(reopened.lastScannedHeight(), 125u);
+    std::stringstream repaired;
+    reopened.save(repaired);
+    // Byte equality includes every output, cursor, index, history metadata and
+    // reservation: only the seeded direction/amount/fee differ from the old cache.
+    EXPECT_EQ(repaired.str(), expected.str());
+    WalletLedger again(me);
+    again.load(repaired);
+    EXPECT_TRUE(again.confirmedHistoryRepairCandidates().empty());
+    EXPECT_FALSE(again.repairConfirmedHistory(spend));
+    again.rollbackToHeight(110);
+    EXPECT_EQ(again.depositBalance(a), 8000u);
+    EXPECT_EQ(again.depositBalance(b), 9000u);
+  }
+}
+
+TEST(WalletLedger, ConfirmedCacheRepairRefusesIncompleteEvidenceWithoutMutation) {
+  const auto me = derivePqWalletKeys(spendSecret(9, 1));
+  const auto payer = derivePqWalletKeys(spendSecret(7, 3));
+  WalletLedger original(me);
+  auto a = payTo(payer, me, 8001, 8000, 0xb3);
+  auto b = payTo(payer, me, 9001, 9000, 0xb4);
+  ASSERT_TRUE(original.processTransaction(a.tx, a.txid, 100));
+  ASSERT_TRUE(original.processTransaction(b.tx, b.txid, 100));
+  auto spend = buildPqTransaction(original.spendableInputs(), {PqSendOutput{me.viewPub, me.spendPub, 16994}}, me.spendPub, me.spendSk);
+  const auto txid = getObjectHash(spend);
+  ASSERT_TRUE(original.processTransaction(spend, txid, 110, 1234));
+  auto& row = const_cast<PqWalletTransaction&>(*original.historyByTxid(txid));
+  row.outgoing = false; row.netAmount = 16994; row.fee = 0;
+  std::stringstream source;
+  original.save(source);
+  for (unsigned fault = 0; fault != 7; ++fault) {
+    SCOPED_TRACE(fault);
+    WalletLedger damaged(me);
+    std::stringstream input(source.str());
+    damaged.load(input);
+    auto& outputs = const_cast<std::vector<PqWalletOutput>&>(damaged.outputs());
+    if (fault == 0) outputs.erase(outputs.begin()); // Missing an owned input.
+    if (fault == 1) outputs[0].spentHeight = 109; // Inconsistent confirmation.
+    if (fault == 2) outputs.back().amount += 1; // Incorrect cached credit.
+    if (fault == 3) outputs[0].amount = 1; // Would yield a negative fee.
+    if (fault == 4) outputs[0].spentTxid = Crypto::Hash{}; // Legacy missing identity.
+    if (fault == 5) outputs.back().height = 109; // Inconsistent cached receipt.
+    if (fault == 6) outputs[0].outputIndex += 1; // Incorrect cached input outpoint.
+    std::stringstream cache;
+    damaged.save(cache);
+    WalletLedger reopened(me);
+    reopened.load(cache); // Rebuild lookup indices after fault injection.
+    EXPECT_FALSE(reopened.repairConfirmedHistory(spend));
+    auto wrong = spend;
+    wrong.extra.push_back(42);
+    EXPECT_FALSE(reopened.repairConfirmedHistory(wrong));
+    std::stringstream after;
+    reopened.save(after);
+    EXPECT_EQ(after.str(), cache.str());
+  }
+}
+
+TEST(WalletLedger, ConfirmedCacheRepairDoesNotTouchPendingOrHealthyRows) {
+  const auto me = derivePqWalletKeys(spendSecret(9, 1));
+  const auto payer = derivePqWalletKeys(spendSecret(7, 3));
+  WalletLedger ledger(me);
+  auto funding = payTo(payer, me, 8001, 8000, 0xb5);
+  ASSERT_TRUE(ledger.processTransaction(funding.tx, funding.txid, 100));
+  EXPECT_TRUE(ledger.confirmedHistoryRepairCandidates().empty());
+  EXPECT_FALSE(ledger.repairConfirmedHistory(funding.tx));
+  auto spend = buildPqTransaction(ledger.spendableInputs(), {PqSendOutput{me.viewPub, me.spendPub, 7994}}, me.spendPub, me.spendSk);
+  const auto txid = getObjectHash(spend);
+  ASSERT_TRUE(ledger.processTransaction(spend, txid, WalletLedger::UNCONFIRMED_HEIGHT));
+  auto& row = const_cast<PqWalletTransaction&>(*ledger.historyByTxid(txid));
+  row.outgoing = false; row.netAmount = 7994; row.fee = 0;
+  std::stringstream before;
+  ledger.save(before);
+  EXPECT_TRUE(ledger.confirmedHistoryRepairCandidates().empty());
+  EXPECT_FALSE(ledger.repairConfirmedHistory(spend));
+  std::stringstream after;
+  ledger.save(after);
+  EXPECT_EQ(before.str(), after.str());
+}
