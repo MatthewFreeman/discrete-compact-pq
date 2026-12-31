@@ -128,7 +128,14 @@ void WalletLedgerConsumer::startHistoryRepair(INode& source) {
               consumer->lockLedger()->repairConfirmedHistory(tx);
             }
           }
-          if (!consumer->lockLedger()->pendingHistoryCount()) return;
+          const size_t remaining = consumer->lockLedger()->pendingHistoryCount();
+          if (!remaining) return;
+          // Do not immediately replay a large unanswered pass. A single
+          // partial batch starts at one second; larger backlogs wait longer.
+          if (!failed) {
+            const size_t batches = (remaining + INode::HISTORY_BATCH_SIZE - 1) / INode::HISTORY_BATCH_SIZE;
+            delay = std::max(delay, static_cast<unsigned>(std::min<size_t>(60, batches)));
+          }
           if (!failed) resume = 0;
           limit = failed ? std::max<size_t>(1, limit / 2) : INode::HISTORY_BATCH_SIZE;
           std::unique_lock<std::mutex> lock(state->mutex);

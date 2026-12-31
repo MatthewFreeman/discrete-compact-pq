@@ -242,7 +242,7 @@ void WalletGreen::shutdown() {
 }
 
 void WalletGreen::doShutdown() {
-  if (m_pqConsumer) m_pqConsumer->stopHistoryRepair();
+  stopHistoryRepair();
   stopBlockchainSynchronizer();
   m_blockchainSynchronizer.removeObserver(this);
 
@@ -1801,6 +1801,10 @@ uint64_t WalletGreen::getPendingBalance(const std::string& address) const {
   return total >= available ? total - available : 0;
 }
 
+void WalletGreen::stopHistoryRepair() {
+  if (m_pqConsumer) m_pqConsumer->stopHistoryRepair();
+}
+
 size_t WalletGreen::getPendingHistoryCount() const {
   return m_pqConsumer ? m_pqConsumer->lockLedger()->pendingHistoryCount() : 0;
 }
@@ -2071,7 +2075,7 @@ void WalletGreen::start() {
 }
 
 void WalletGreen::stop() {
-  if (m_pqConsumer) m_pqConsumer->stopHistoryRepair();
+  stopHistoryRepair();
   m_logger(INFO, BRIGHT_WHITE) << "Stopping container";
   m_stopped = true;
   m_eventOccurred.set();

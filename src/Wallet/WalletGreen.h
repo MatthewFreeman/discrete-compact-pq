@@ -248,6 +248,8 @@ public:
 
   virtual size_t getTransactionCount() const override;
   size_t getPendingHistoryCount() const override;
+  // Quiesce background changes before the service takes its final checkpoint.
+  void stopHistoryRepair();
   virtual WalletTransaction getTransaction(size_t transactionIndex) const override;
 
   virtual size_t getTransactionTransferCount(size_t transactionIndex) const override;
