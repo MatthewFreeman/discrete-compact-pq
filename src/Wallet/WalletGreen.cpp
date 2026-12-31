@@ -902,8 +902,36 @@ void WalletGreen::loadWalletCache(std::unordered_set<Crypto::PublicKey>& addedKe
   // cursor + owned outputs from the persisted blob so it resumes instead of
   // rescanning from genesis. No-op when there is no PQ state or no consumer.
   restorePqStateBlob();
+  repairPqConfirmedHistory();
 
   m_logger(DEBUGGING) << "Container cache loaded";
+}
+
+void WalletGreen::repairPqConfirmedHistory() {
+  if (m_offlineMode || !m_pqConsumer) return;
+  const auto ids = m_pqConsumer->lockLedger()->confirmedHistoryRepairCandidates();
+  for (const auto& id : ids) {
+    try {
+      Transaction tx{};
+      std::promise<std::error_code> promise;
+      auto future = promise.get_future();
+      // The node callback runs independently. Never hold the ledger mutex while
+      // fetching; repair rechecks every cached association before changing a row.
+      m_node.getTransaction(id, tx, [&promise](std::error_code ec) { promise.set_value(ec); });
+      const auto ec = future.get();
+      if (ec || getObjectHash(tx) != id) {
+        m_logger(WARNING) << "Confirmed history repair deferred for " << Common::podToHex(id);
+        continue;
+      }
+      if (m_pqConsumer->lockLedger()->repairConfirmedHistory(tx)) {
+        m_logger(INFO) << "Repaired confirmed history for " << Common::podToHex(id);
+      }
+    } catch (const std::exception& e) {
+      // A missing transaction must not enter load()'s cache-reset fallback.
+      m_logger(WARNING) << "Confirmed history repair deferred for " << Common::podToHex(id)
+                        << ": " << e.what();
+    }
+  }
 }
 
 void WalletGreen::saveWalletCache(ContainerStorage& storage, const Crypto::chacha8_key& key, WalletSaveLevel saveLevel,

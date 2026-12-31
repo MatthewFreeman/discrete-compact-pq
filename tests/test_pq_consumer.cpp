@@ -537,3 +537,44 @@ int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
+
+
+TEST(WalletLedgerConsumer, RejectedRetryRollbackKeepsAdmittedSpendAndOutgoingHistory) {
+  for (const bool rollbackFirst : {false, true}) {
+    SCOPED_TRACE(rollbackFirst);
+    Logging::ConsoleLogger logger(Logging::ERROR);
+    const auto me = derivePqWalletKeys(spendSecret(9, 1));
+    const auto payer = derivePqWalletKeys(spendSecret(7, 3));
+    WalletLedgerConsumer consumer(me, SynchronizationStart{0, 0}, logger);
+    auto funding = payTo(payer, me, 8001, 8000, 0x98);
+    auto block = makeBlock(funding);
+    ASSERT_EQ(consumer.onNewBlocks(&block, 100, 1), 1u);
+    auto inputs = consumer.lockLedger()->spendableInputs();
+    auto original = buildPqTransaction(inputs, {PqSendOutput{me.viewPub, me.spendPub, 7994}}, me.spendPub, me.spendSk);
+    auto retry = buildPqTransaction(inputs, {PqSendOutput{me.viewPub, me.spendPub, 7994}}, me.spendPub, me.spendSk);
+    const auto originalId = getObjectHash(original), retryId = getObjectHash(retry);
+    auto reader = createTransactionPrefix(retry);
+    ASSERT_FALSE(consumer.addUnconfirmedTransaction(*reader));
+    if (rollbackFirst) consumer.removeUnconfirmedTransaction(retryId);
+    std::vector<std::unique_ptr<ITransactionReader>> added;
+    added.push_back(createTransactionPrefix(original));
+    ASSERT_FALSE(consumer.onPoolUpdated(added, {}));
+    consumer.removeUnconfirmedTransaction(retryId);
+    EXPECT_EQ(consumer.lockLedger()->balance(), 7994u);
+    EXPECT_EQ(consumer.getKnownPoolTxIds().count(originalId), 1u);
+    auto row = consumer.historyEntry(originalId);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_TRUE(row->outgoing);
+    EXPECT_EQ(row->netAmount, -6);
+    EXPECT_EQ(row->fee, 6u);
+    auto confirmed = makeBlock(original);
+    ASSERT_EQ(consumer.onNewBlocks(&confirmed, 110, 1), 1u);
+    row = consumer.historyEntry(originalId);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_TRUE(row->outgoing);
+    EXPECT_EQ(row->netAmount, -6);
+    EXPECT_EQ(row->fee, 6u);
+    EXPECT_EQ(consumer.lockLedger()->balance(), 7994u);
+    EXPECT_EQ(consumer.historyEntry(retryId), std::nullopt);
+  }
+}

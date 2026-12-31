@@ -122,13 +122,13 @@ jobs:
             --target PqGroupedAuthTests PqValidationTests PqTxBuilderTests PqSenderTests PqDeriveTests \
                      PqChainTests PqDaemonTrustTests PqPaymentProofTests PqDomainsTests \
                      PqSuitesTests PqRescueTests PqXiRecoveryTests XiProofTests PqMinerKeyTests UnitTests \
-                     PqSlhDsaTests PqPolicyTests PqSingleTests PqWalletStateTests \
+                     PqSlhDsaTests PqPolicyTests PqSingleTests PqWalletStateTests PqConsumerTests \
             -- -j"$(nproc)"
 
           # PqWalletSyncE2E is a filtered run of the UnitTests binary, so it needs
           # no target of its own.
           ctest --test-dir build/security -C Release --output-on-failure \
-            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqSuitesTests|PqRescueTests|PqXiRecoveryTests|XiProofTests|PqMinerKeyTests|PqSlhDsaTests|PqPolicyTests|PqSingleTests|PqWalletStateTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
+            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqSuitesTests|PqRescueTests|PqXiRecoveryTests|XiProofTests|PqMinerKeyTests|PqSlhDsaTests|PqPolicyTests|PqSingleTests|PqWalletStateTests|PqConsumerTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
 
       - name: Check the generated xi-proof tables against faest-ref
         run: python3 external/xi_faest/generated/regenerate.py --check

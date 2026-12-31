@@ -203,6 +203,14 @@ public:
   // The history row for `txid`, or nullptr if this tx never touched the wallet.
   const PqWalletTransaction* historyByTxid(const Crypto::Hash& txid) const;
 
+  // Confirmed rows marked incoming despite spending cached owned outputs.
+  // Detection needs no transaction fetch; returned identities keep history order.
+  std::vector<Crypto::Hash> confirmedHistoryRepairCandidates() const;
+  // Repair only the history classification from the exact transaction. All
+  // inputs must be attributable; incomplete or inconsistent evidence is refused.
+  // Outputs, reservations, history identity/order and scan height never change.
+  bool repairConfirmedHistory(const Transaction& tx);
+
   // Reorg support: drop outputs received at height >= h, and un-spend outputs
   // whose spend was seen at height >= h.
   void rollbackToHeight(uint32_t h);
